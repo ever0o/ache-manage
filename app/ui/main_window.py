@@ -1,0 +1,589 @@
+# -*- coding: utf-8 -*-
+"""主窗口：左侧导航 + 右侧多视图 + 托盘提醒 + 主题/备份。"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+from PySide6.QtCore import QTimer, Qt
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import (
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
+    QStackedWidget, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QListWidget,
+)
+
+from .. import backup, notifier, repository, resource_path, services
+from ..models import PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER
+from ..theme import apply_theme
+from .board_view import BoardView
+from .bulk_item_dialog import BulkItemDialog
+from .daily_view import DailyView
+from .dashboard_view import DashboardView
+from .list_view import ListView
+from .project_dialog import ProjectDialog
+from .projects_view import ProjectsView
+from .sync_view import SyncView
+from .user_dialog import UserDialog
+from .workitem_dialog import WorkItemDialog
+
+ICON_PATH = resource_path("assets/icon.ico")
+
+
+class MainWindow(QMainWindow):
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("ache-manager 项目管理")
+        self.resize(1200, 760)
+        if ICON_PATH.exists():
+            self.setWindowIcon(QIcon(str(ICON_PATH)))
+
+        # 状态
+        self._current_nav: str | int = "dashboard"
+        self._project_view = "board"
+        self._projects: list = []
+        self._type_filters = set(TYPE_ORDER)
+        self._priority_filter = ""
+        self._keyword = ""
+        self._notified: set[tuple[int, str]] = set()
+        self._really_quit = False
+
+        self._build_central()
+        self._build_tray()
+
+        # 定时提醒：启动时 + 每小时
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._check_due_items)
+        self._timer.start(3600 * 1000)
+        QTimer.singleShot(1500, self._check_due_items)
+
+        # 定时备份：启动后 + 每小时检查当日是否已备份
+        self._backup_timer = QTimer(self)
+        self._backup_timer.timeout.connect(self._auto_backup_scheduled)
+        self._backup_timer.start(3600 * 1000)
+        QTimer.singleShot(3000, self._auto_backup_scheduled)
+
+        self.refresh_projects_nav()
+        self.navigate("dashboard")
+
+    # ================= 界面构建 =================
+
+    def _build_project_bar(self, page_layout: QVBoxLayout) -> None:
+        """项目管理栏：项目选择 + 视图切换 + 新建（第一行），筛选（第二行）。"""
+        bar = QFrame()
+        bar.setObjectName("projectBar")
+        bar_layout = QVBoxLayout(bar)
+        bar_layout.setContentsMargins(4, 4, 4, 4)
+        bar_layout.setSpacing(6)
+
+        # 第一行：项目选择、视图切换、新建工作项
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("项目"))
+        self._project_combo = QComboBox()
+        self._project_combo.setMinimumWidth(180)
+        self._project_combo.currentIndexChanged.connect(self._on_project_combo_changed)
+        row1.addWidget(self._project_combo)
+        row1.addSpacing(12)
+        row1.addWidget(QLabel("视图"))
+        self._view_btn_group = QButtonGroup(self)
+        self._view_btn_group.setExclusive(True)
+        self._board_btn = QPushButton("看板")
+        self._board_btn.setCheckable(True)
+        self._board_btn.setChecked(True)
+        self._list_btn = QPushButton("列表")
+        self._list_btn.setCheckable(True)
+        self._view_btn_group.addButton(self._board_btn, 0)
+        self._view_btn_group.addButton(self._list_btn, 1)
+        self._view_btn_group.idClicked.connect(self._on_view_mode_changed)
+        row1.addWidget(self._board_btn)
+        row1.addWidget(self._list_btn)
+        row1.addStretch(1)
+        new_btn = QPushButton("新建工作项")
+        new_btn.setObjectName("primaryButton")
+        new_btn.clicked.connect(lambda: self._new_item())
+        row1.addWidget(new_btn)
+        bulk_btn = QPushButton("批量新建")
+        bulk_btn.clicked.connect(self._bulk_new_item)
+        row1.addWidget(bulk_btn)
+        bar_layout.addLayout(row1)
+
+        # 第二行：筛选条件 + 泳道分组
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("筛选"))
+        self._type_checks: dict[str, QCheckBox] = {}
+        for t in TYPE_ORDER:
+            check = QCheckBox(TYPE_LABELS[t])
+            check.setChecked(True)
+            check.toggled.connect(self._on_filter_changed)
+            row2.addWidget(check)
+        row2.addSpacing(8)
+        row2.addWidget(QLabel("优先级"))
+        self._priority_combo = QComboBox()
+        self._priority_combo.addItem("全部", "")
+        for p in PRIORITY_ORDER:
+            self._priority_combo.addItem(PRIORITY_LABELS[p], p)
+        self._priority_combo.currentIndexChanged.connect(self._on_filter_changed)
+        row2.addWidget(self._priority_combo)
+        self._search_edit = QLineEdit()
+        self._search_edit.setPlaceholderText("搜索标题 / 详情")
+        self._search_edit.setFixedWidth(180)
+        self._search_edit.textChanged.connect(self._on_filter_changed)
+        row2.addWidget(self._search_edit)
+        row2.addSpacing(8)
+        row2.addWidget(QLabel("泳道"))
+        self._grouping_combo = QComboBox()
+        self._grouping_combo.addItem("按类型", "type")
+        self._grouping_combo.addItem("按优先级", "priority")
+        self._grouping_combo.addItem("不分组", "none")
+        self._grouping_combo.currentIndexChanged.connect(self._on_grouping_changed)
+        row2.addWidget(self._grouping_combo)
+        row2.addStretch(1)
+        bar_layout.addLayout(row2)
+
+        page_layout.addWidget(bar)
+
+    def _build_central(self) -> None:
+        central = QWidget()
+        root = QHBoxLayout(central)
+        root.setContentsMargins(6, 6, 6, 6)
+
+        # ---------- 左侧导航 ----------
+        sidebar = QWidget()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(230)
+        side = QVBoxLayout(sidebar)
+
+        side.addWidget(QLabel("导航"))
+        self._nav_list = QListWidget()
+        self._nav_list.setObjectName("navList")
+        # 不获取焦点，避免 Windows 风格绘制刺眼的焦点框
+        self._nav_list.setFocusPolicy(Qt.NoFocus)
+        self._nav_list.addItem("仪表盘")
+        self._nav_list.addItem("每日进度")
+        self._nav_list.addItem("项目管理")
+        self._nav_list.addItem("同步管理")
+        self._nav_list.setCurrentRow(0)
+        self._nav_list.currentRowChanged.connect(self._on_nav_changed)
+        side.addWidget(self._nav_list)
+
+        side.addStretch(1)
+        self._theme_btn = QPushButton("切换暗色")
+        self._theme_btn.clicked.connect(self._toggle_theme)
+        side.addWidget(self._theme_btn)
+        self._update_theme_button()
+
+        root.addWidget(sidebar)
+
+        # ---------- 右侧视图 ----------
+        self._stack = QStackedWidget()
+        self._dashboard = DashboardView()
+        self._daily = DailyView()
+        self._projects_view = ProjectsView()
+        self._sync_view = SyncView()
+
+        # 项目页：顶部项目管理栏 + 下方看板/列表
+        project_page = QWidget()
+        page_layout = QVBoxLayout(project_page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(6)
+        self._build_project_bar(page_layout)
+        self._content_stack = QStackedWidget()
+        self._board = BoardView()
+        self._list = ListView()
+        self._content_stack.addWidget(self._board)   # 0 看板
+        self._content_stack.addWidget(self._list)    # 1 列表
+        page_layout.addWidget(self._content_stack, 1)
+
+        self._stack.addWidget(self._dashboard)      # 0
+        self._stack.addWidget(self._daily)          # 1
+        self._stack.addWidget(self._projects_view)  # 2
+        self._stack.addWidget(self._sync_view)      # 3
+        self._stack.addWidget(project_page)         # 4
+        root.addWidget(self._stack, 1)
+        self.setCentralWidget(central)
+
+        # 信号连接
+        self._dashboard.edit_profile_requested.connect(self._edit_profile)
+        self._dashboard.edit_item_requested.connect(self._edit_item)
+        self._dashboard.jump_project_requested.connect(self.jump_to_project)
+        self._daily.filter_changed.connect(self._on_daily_filter_changed)
+        self._board.item_moved.connect(self._on_item_moved)
+        self._board.edit_requested.connect(self._edit_item)
+        self._board.delete_requested.connect(self._delete_item)
+        self._list.edit_requested.connect(self._edit_item)
+        self._list.delete_requested.connect(self._delete_item)
+        self._projects_view.open_requested.connect(self.jump_to_project)
+        self._projects_view.create_requested.connect(self._new_project)
+        self._projects_view.edit_requested.connect(self._edit_project)
+        self._projects_view.delete_requested.connect(self._delete_project)
+        self._sync_view.data_changed.connect(self.refresh_current)
+
+    def _build_tray(self) -> None:
+        self._tray = None
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon = self.windowIcon() if ICON_PATH.exists() else self.style().standardIcon(
+            QStyle.StandardPixmap.SP_ComputerIcon
+        )
+        self._tray = QSystemTrayIcon(icon, self)
+        menu = QMenu()
+        show_action = menu.addAction("显示主窗口")
+        show_action.triggered.connect(self._show_window)
+        quit_action = menu.addAction("退出")
+        quit_action.triggered.connect(self._quit)
+        self._tray.setContextMenu(menu)
+        self._tray.setToolTip("ache-manager 项目管理")
+        self._tray.activated.connect(
+            lambda reason: self._show_window()
+            if reason == QSystemTrayIcon.Trigger else None
+        )
+        self._tray.show()
+
+    # ================= 导航与刷新 =================
+
+    def navigate(self, nav: str | int) -> None:
+        self._current_nav = nav
+        if nav == "dashboard":
+            self._stack.setCurrentIndex(0)
+        elif nav == "daily":
+            self._stack.setCurrentIndex(1)
+        elif nav == "projects":
+            self._stack.setCurrentIndex(2)
+        elif nav == "sync":
+            self._stack.setCurrentIndex(3)
+        else:
+            self._stack.setCurrentIndex(4)
+            self._content_stack.setCurrentIndex(
+                0 if self._project_view == "board" else 1
+            )
+            self._sync_project_combo()
+        self._sync_nav_selection()
+        self.refresh_current()
+
+    def refresh_current(self) -> None:
+        nav = self._current_nav
+        if nav == "dashboard":
+            self._refresh_dashboard()
+        elif nav == "daily":
+            self._refresh_daily()
+        elif nav == "projects":
+            self._refresh_projects()
+        elif nav == "sync":
+            self._sync_view.refresh_status()
+        else:
+            items = repository.list_work_items(
+                project_id=nav,
+                types=sorted(self._type_filters) or None,
+                priority=self._priority_filter or None,
+                keyword=self._keyword or None,
+            )
+            self._board.set_items(items)
+            self._list.set_items(items)
+
+    def _refresh_dashboard(self) -> None:
+        items = repository.list_work_items(only_open=True, order="deadline")
+        since = (date.today() - timedelta(days=12 * 31)).isoformat()
+        heatmap_counts = repository.daily_completed_counts(since)
+        self._dashboard.set_data(
+            repository.get_user(), repository.dashboard_stats(),
+            items, heatmap_counts,
+        )
+
+    def _refresh_projects(self) -> None:
+        projects = repository.list_projects()
+        self._projects_view.set_data(projects, repository.project_status_counts())
+
+    def _refresh_daily(self) -> None:
+        end = date.today()
+        start = end - timedelta(days=self._daily.range_days() - 1)
+        entries = repository.activity_entries_between(
+            start.isoformat(), end.isoformat(),
+            self._daily.action_filter() or None,
+        )
+        self._daily.set_data(entries)
+
+    def refresh_projects_nav(self, select_id: int | None = None) -> None:
+        """重建项目选择下拉框。"""
+        self._projects = repository.list_projects()
+        self._project_combo.blockSignals(True)
+        self._project_combo.clear()
+        for p in self._projects:
+            self._project_combo.addItem(p.name, p.id)
+        self._project_combo.blockSignals(False)
+        if select_id is not None:
+            self.navigate(select_id)
+        else:
+            self._sync_project_combo()
+            self._sync_nav_selection()
+
+    def _sync_project_combo(self) -> None:
+        self._project_combo.blockSignals(True)
+        index = -1
+        if isinstance(self._current_nav, int):
+            index = next(
+                (i for i, p in enumerate(self._projects)
+                 if p.id == self._current_nav),
+                -1,
+            )
+        self._project_combo.setCurrentIndex(index)
+        self._project_combo.blockSignals(False)
+
+    def _sync_nav_selection(self) -> None:
+        self._nav_list.blockSignals(True)
+        if self._current_nav == "dashboard":
+            self._nav_list.setCurrentRow(0)
+        elif self._current_nav == "daily":
+            self._nav_list.setCurrentRow(1)
+        elif self._current_nav == "projects":
+            self._nav_list.setCurrentRow(2)
+        elif self._current_nav == "sync":
+            self._nav_list.setCurrentRow(3)
+        else:
+            self._nav_list.setCurrentRow(-1)
+        self._nav_list.blockSignals(False)
+
+    def jump_to_project(self, project_id: int) -> None:
+        self.navigate(project_id)
+
+    # ================= 事件处理 =================
+
+    def _on_nav_changed(self, row: int) -> None:
+        if row == 0:
+            self.navigate("dashboard")
+        elif row == 1:
+            self.navigate("daily")
+        elif row == 2:
+            self.navigate("projects")
+        elif row == 3:
+            self.navigate("sync")
+
+    def _on_project_combo_changed(self, index: int) -> None:
+        if index < 0:
+            return
+        project_id = self._project_combo.itemData(index)
+        if project_id is not None:
+            self.navigate(project_id)
+
+    def _on_daily_filter_changed(self) -> None:
+        if self._current_nav == "daily":
+            self._refresh_daily()
+
+    def _on_view_mode_changed(self, button_id: int) -> None:
+        self._project_view = "board" if button_id == 0 else "list"
+        if isinstance(self._current_nav, int):
+            self._content_stack.setCurrentIndex(button_id)
+            self.refresh_current()
+            return
+        # 当前未在项目页：自动进入第一个项目，保证切换始终生效
+        if self._projects:
+            self.navigate(self._projects[0].id)
+        else:
+            QMessageBox.information(self, "提示", "请先新建一个项目")
+
+    def _on_filter_changed(self, *_args) -> None:
+        self._type_filters = {
+            t for t, check in self._type_checks.items() if check.isChecked()
+        }
+        self._priority_filter = self._priority_combo.currentData()
+        self._keyword = self._search_edit.text().strip()
+        if isinstance(self._current_nav, int):
+            self.refresh_current()
+
+    def _on_grouping_changed(self, _index: int) -> None:
+        self._board.set_grouping(self._grouping_combo.currentData())
+
+    # ---------- 项目 ----------
+
+    def _new_project(self) -> None:
+        dlg = ProjectDialog(parent=self)
+        if dlg.exec() == ProjectDialog.Accepted:
+            data = dlg.get_data()
+            project = services.create_project(data["name"], data["description"])
+            self.refresh_projects_nav()
+            self.navigate("projects")
+            self._projects_view.select_project(project.id)
+
+    def _current_project(self):
+        if isinstance(self._current_nav, int):
+            return repository.get_project(self._current_nav)
+        return None
+
+    def _edit_project(self) -> None:
+        project = self._projects_view.selected_project()
+        if project is None:
+            project = self._current_project()
+        if project is None:
+            QMessageBox.information(self, "提示", "请先在项目管理页选择一个项目")
+            return
+        dlg = ProjectDialog(project, self)
+        if dlg.exec() == ProjectDialog.Accepted:
+            data = dlg.get_data()
+            services.update_project(project.id, data["name"], data["description"])
+            self.refresh_projects_nav()
+            self.refresh_current()
+
+    def _delete_project(self) -> None:
+        project = self._projects_view.selected_project()
+        if project is None:
+            project = self._current_project()
+        if project is None:
+            QMessageBox.information(self, "提示", "请先在项目管理页选择一个项目")
+            return
+        answer = QMessageBox.question(
+            self, "确认删除",
+            f"删除项目「{project.name}」将同时删除其下所有工作项与附件，确定？",
+        )
+        if answer == QMessageBox.Yes:
+            services.delete_project(project.id)
+            self.refresh_projects_nav()
+            self.navigate("projects")
+
+    # ---------- 工作项 ----------
+
+    def _new_item(self) -> None:
+        project_id = self._current_nav if isinstance(self._current_nav, int) else None
+        if project_id is None:
+            project = self._current_project()
+            if project is None:
+                QMessageBox.information(self, "提示", "请先创建并选择一个项目")
+                return
+            project_id = project.id
+        dlg = WorkItemDialog(parent=self)
+        if dlg.exec() == WorkItemDialog.Accepted:
+            data = dlg.get_data()
+            services.create_work_item(
+                project_id, data["type"], data["title"], data["description"],
+                status=data["status"], priority=data["priority"],
+                deadline=data["deadline"],
+            )
+            self.refresh_current()
+
+    def _bulk_new_item(self) -> None:
+        project_id = self._current_nav if isinstance(self._current_nav, int) else None
+        if project_id is None:
+            QMessageBox.information(self, "提示", "请先选择一个项目")
+            return
+        dlg = BulkItemDialog(parent=self)
+        if dlg.exec() == BulkItemDialog.Accepted:
+            data = dlg.get_data()
+            for title in data["titles"]:
+                services.create_work_item(
+                    project_id, data["type"], title,
+                    status=data["status"], priority=data["priority"],
+                    deadline=data["deadline"],
+                )
+            self.refresh_current()
+
+    def _edit_item(self, item_id: int) -> None:
+        item = repository.get_work_item(item_id)
+        if item is None:
+            return
+        dlg = WorkItemDialog(item, parent=self)
+        if dlg.exec() == WorkItemDialog.Accepted:
+            data = dlg.get_data()
+            try:
+                services.update_work_item(
+                    item_id, data["title"], data["description"],
+                    data["priority"], data["deadline"], data["status"],
+                )
+            except services.BusinessError as exc:
+                QMessageBox.warning(self, "提示", str(exc))
+            self.refresh_current()
+
+    def _delete_item(self, item_id: int) -> None:
+        item = repository.get_work_item(item_id)
+        if item is None:
+            return
+        answer = QMessageBox.question(self, "确认删除", f"删除工作项「{item.title}」？")
+        if answer == QMessageBox.Yes:
+            services.delete_work_item(item_id)
+            self.refresh_current()
+
+    def _on_item_moved(self, item_id: int, target_status: str) -> None:
+        try:
+            services.change_status(item_id, target_status)
+        except services.BusinessError as exc:
+            QMessageBox.warning(self, "无法移动", str(exc))
+        self.refresh_current()
+
+    # ---------- 用户 ----------
+
+    def _edit_profile(self) -> None:
+        user = repository.get_user()
+        dlg = UserDialog(user, first_run=False, parent=self)
+        if dlg.exec() == UserDialog.Accepted:
+            data = dlg.get_data()
+            repository.update_user(user.id, data["name"], data["title"],
+                                   data["avatar_path"])
+            self.refresh_current()
+
+    # ---------- 主题 ----------
+
+    def _toggle_theme(self) -> None:
+        current = repository.get_setting("theme", "light")
+        new_theme = "dark" if current == "light" else "light"
+        repository.set_setting("theme", new_theme)
+        apply_theme(QApplication.instance(), new_theme)
+        self._update_theme_button()
+
+    def _update_theme_button(self) -> None:
+        current = repository.get_setting("theme", "light")
+        self._theme_btn.setText("切换暗色" if current == "light" else "切换亮色")
+
+    # ---------- 备份 ----------
+
+    def _auto_backup_scheduled(self) -> None:
+        """定时自动备份：当日尚未备份则备份一次（静默失败）。"""
+        if getattr(self, "_backup_disabled", False):
+            return
+        try:
+            backup.auto_backup()
+        except OSError:
+            pass
+
+    # ---------- 提醒 ----------
+
+    def _check_due_items(self) -> None:
+        if self._tray is None:
+            return
+        due_today, overdue = notifier.find_due_items()
+        today = date.today().isoformat()
+        messages = []
+        for item in due_today:
+            key = (item.id, today)
+            if key not in self._notified:
+                self._notified.add(key)
+                messages.append(f"[今日到期] [{item.project_name}] {item.title}")
+        for item in overdue:
+            key = (item.id, today)
+            if key not in self._notified:
+                self._notified.add(key)
+                messages.append(f"[已超期 {item.deadline}] [{item.project_name}] {item.title}")
+        if messages:
+            body = "\n".join(messages[:10])
+            if len(messages) > 10:
+                body += f"\n…等 {len(messages)} 项"
+            self._tray.showMessage("截止日期提醒", body, QSystemTrayIcon.Warning, 8000)
+
+    # ---------- 窗口行为 ----------
+
+    def _show_window(self) -> None:
+        self.showNormal()
+        self.activateWindow()
+
+    def _quit(self) -> None:
+        self._really_quit = True
+        QApplication.quit()
+
+    def closeEvent(self, event) -> None:
+        # 关闭按钮 = 隐藏到托盘，保证提醒常驻；托盘不可用时直接退出
+        if self._really_quit or self._tray is None:
+            event.accept()
+            return
+        event.ignore()
+        self.hide()
+        self._tray.showMessage(
+            "ache-manager", "应用已最小化到托盘，截止日期提醒仍会按时推送。",
+            QSystemTrayIcon.Information, 3000,
+        )

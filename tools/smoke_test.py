@@ -1,0 +1,163 @@
+# -*- coding: utf-8 -*-
+"""离屏冒烟测试：验证所有视图可构建、切换与刷新（不弹窗）。"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from app import database
+
+database.init(Path(tempfile.mkdtemp()) / "smoke.db")
+
+from app import repository, services  # noqa: E402
+
+app = QApplication([])
+
+from app.theme import apply_theme  # noqa: E402
+
+apply_theme(app, "light")
+repository.create_user("冒烟测试", "工程师")
+
+from app.ui.main_window import MainWindow  # noqa: E402
+
+win = MainWindow()
+win._backup_timer.stop()   # 冒烟环境不触碰真实备份目录
+win._backup_disabled = True
+win.show()
+app.processEvents()
+
+# 造数据，强制走看板/列表/仪表盘/每日进度各渲染路径
+p = services.create_project("演示项目")
+task = services.create_work_item(p.id, "task", "任务一")
+services.create_work_item(p.id, "bug", "缺陷一")
+services.create_work_item(p.id, "requirement", "需求一", deadline="2000-01-01")
+services.change_status(task.id, "doing")
+services.change_status(task.id, "done")
+
+win.refresh_projects_nav(select_id=p.id)
+app.processEvents()
+assert win._stack.currentIndex() == 4              # 项目页
+assert win._content_stack.currentIndex() == 0      # 看板
+win._list_btn.click()       # 项目管理栏切换到列表
+app.processEvents()
+assert win._content_stack.currentIndex() == 1 and win._project_view == "list"
+win._board_btn.click()
+app.processEvents()
+assert win._content_stack.currentIndex() == 0
+
+# 在仪表盘页点击视图切换：应自动进入第一个项目
+win.navigate("dashboard")
+app.processEvents()
+win._list_btn.click()
+app.processEvents()
+assert win._current_nav == p.id and win._stack.currentIndex() == 4
+assert win._content_stack.currentIndex() == 1
+
+# 项目管理页
+win._nav_list.setCurrentRow(2)
+app.processEvents()
+assert win._stack.currentIndex() == 2
+win._projects_view.select_project(p.id)
+assert win._projects_view.selected_project().id == p.id
+
+# 回归：卡片网格重建不残留行 stretch（曾导致第三张卡片被拉高）
+pv = win._projects_view
+counts = repository.project_status_counts()
+services.create_project("临时项目二")
+services.create_project("临时项目三")
+projects = repository.list_projects()
+assert len(projects) == 3
+pv.set_data(projects[:1], counts)          # 模拟只有 1 个项目时的布局
+pv.set_data(projects, counts)              # 再重建 3 个项目
+app.processEvents()
+last_card_row = (len(projects) - 1) // 2
+assert pv._grid.rowStretch(last_card_row) == 0      # 卡片行不被拉伸
+assert pv._grid.rowStretch(last_card_row + 1) == 1  # 末尾空行吸收高度
+
+# 同步管理页 + 快照导出/合并导入往返
+import tempfile
+from app import sync
+win._nav_list.setCurrentRow(3)
+app.processEvents()
+assert win._stack.currentIndex() == 3
+tmp_repo = tempfile.mkdtemp()
+cfg = dict(sync.DEFAULT_CONFIG)
+cfg["repo_dir"] = tmp_repo
+pb = services.create_project("同步往返项目")
+sync.export_snapshot(cfg)                     # 写出 JSON 快照（git 提交非必须）
+repository.delete_project(pb.id)              # 模拟本地删除
+assert repository.get_project(pb.id) is None
+err, stats = sync.import_snapshot(cfg)        # 合并导入应恢复该项目
+assert not err and "work_items" in stats
+assert repository.get_project(pb.id) is not None
+if sync.git_available():
+    assert sync.init_repo(cfg) == ""
+    assert sync.repo_initialized(cfg)
+
+# 导航 + 项目下拉切换
+win._nav_list.setCurrentRow(1)   # 每日进度
+app.processEvents()
+assert win._stack.currentIndex() == 1
+win._project_combo.setCurrentIndex(-1)
+win._project_combo.setCurrentIndex(0)   # 通过下拉框进入项目
+app.processEvents()
+assert win._current_nav == p.id and win._stack.currentIndex() == 4
+
+# 每日进度：范围/动作筛选
+win.navigate("daily")
+app.processEvents()
+win._daily._range_combo.setCurrentIndex(0)   # 近 7 天
+app.processEvents()
+assert win._daily.range_days() == 7
+win._daily._action_combo.setCurrentIndex(2)  # 仅完成
+app.processEvents()
+assert win._daily.action_filter() == "completed"
+win._daily._action_combo.setCurrentIndex(0)
+win._daily._range_combo.setCurrentIndex(1)
+app.processEvents()
+
+win.navigate("dashboard")   # 仪表盘（含热力图）
+app.processEvents()
+
+# 过滤与泳道分组
+win._grouping_combo.setCurrentIndex(1)
+app.processEvents()
+win._search_edit.setText("任务")
+app.processEvents()
+
+# 导航列表不获取焦点（避免焦点框）
+from PySide6.QtCore import Qt as _Qt
+assert win._nav_list.focusPolicy() == _Qt.NoFocus
+
+# 亮色下热力图空单元格应为浅色
+heatmap = win._dashboard._heatmap
+assert heatmap._empty_color().lightness() >= 128
+
+# 暗色主题
+apply_theme(app, "dark")
+app.processEvents()
+# 回归：热力图空单元格随暗色主题变深（不再有刺眼白格）
+assert heatmap._empty_color().lightness() < 128
+
+# 对话框构建验证（不弹出）
+from app.ui.project_dialog import ProjectDialog  # noqa: E402
+from app.ui.workitem_dialog import WorkItemDialog  # noqa: E402
+from app.ui.bulk_item_dialog import BulkItemDialog  # noqa: E402
+
+ProjectDialog(parent=win).deleteLater()
+ProjectDialog(p, parent=win).deleteLater()
+WorkItemDialog(parent=win).deleteLater()
+WorkItemDialog(task, parent=win).deleteLater()
+bulk = BulkItemDialog(parent=win)
+bulk._titles_edit.setPlainText("批量一\n批量二\n\n批量三")
+assert bulk._titles() == ["批量一", "批量二", "批量三"]
+bulk.deleteLater()
+app.processEvents()
+
+win._really_quit = True
+print("SMOKE_OK")

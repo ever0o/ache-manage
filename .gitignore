@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# uv / 虚拟环境
+.venv/
+.python-version
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# IDE
+.idea/
+.vscode/

@@ -1,0 +1,156 @@
+# -*- coding: utf-8 -*-
+"""数据模型与业务常量定义。"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+# ---------- 类型 / 优先级 / 状态常量 ----------
+
+TYPE_LABELS = {"requirement": "需求", "task": "任务", "bug": "Bug"}
+TYPE_ORDER = ["requirement", "task", "bug"]
+
+PRIORITY_LABELS = {"urgent": "紧急", "high": "高", "medium": "中", "low": "低"}
+PRIORITY_ORDER = ["urgent", "high", "medium", "low"]
+
+STATUS_LABELS = {
+    "todo": "待处理",
+    "doing": "进行中",
+    "done": "已完成",
+    "open": "新建",
+    "fixing": "修复中",
+    "resolved": "已解决",
+    "closed": "已关闭",
+}
+
+# 各类型允许的状态流（顺序即流转顺序）
+TYPE_STATUSES = {
+    "requirement": ["todo", "doing", "done"],
+    "task": ["todo", "doing", "done"],
+    "bug": ["open", "fixing", "resolved", "closed"],
+}
+
+DEFAULT_STATUS = {"requirement": "todo", "task": "todo", "bug": "open"}
+
+# 统一"完成"统计口径
+COMPLETED_STATUSES = {"done", "resolved", "closed"}
+DOING_STATUSES = {"doing", "fixing"}
+
+# ---------- 看板列定义 ----------
+# 每项为 (列 key, 列标题, 各类型拖入该列后的目标状态)；None 表示该类型禁止拖入此列
+
+BOARD_COLUMNS = [
+    ("todo", "待处理", {"requirement": "todo", "task": "todo", "bug": "open"}),
+    ("doing", "进行中", {"requirement": "doing", "task": "doing", "bug": "fixing"}),
+    ("done", "已完成", {"requirement": "done", "task": "done", "bug": "resolved"}),
+    ("closed", "已关闭", {"requirement": None, "task": None, "bug": "closed"}),
+]
+
+# 工作项当前状态 → 看板列 key
+STATUS_TO_COLUMN = {
+    "todo": "todo", "open": "todo",
+    "doing": "doing", "fixing": "doing",
+    "done": "done", "resolved": "done",
+    "closed": "closed",
+}
+
+
+def column_status_map(column_key: str) -> dict:
+    """返回看板列对应的 类型→目标状态 映射。"""
+    for key, _title, mapping in BOARD_COLUMNS:
+        if key == column_key:
+            return mapping
+    return {}
+
+
+# ---------- 数据类 ----------
+
+@dataclass
+class User:
+    id: int
+    name: str
+    title: str
+    avatar_path: str
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row) -> "User":
+        return cls(row["id"], row["name"], row["title"] or "",
+                   row["avatar_path"] or "", row["created_at"])
+
+
+@dataclass
+class Project:
+    id: int
+    name: str
+    description: str
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row) -> "Project":
+        return cls(row["id"], row["name"], row["description"] or "",
+                   row["created_at"], row["updated_at"])
+
+
+@dataclass
+class WorkItem:
+    id: int
+    project_id: int
+    type: str
+    title: str
+    description: str
+    status: str
+    priority: str
+    deadline: Optional[str]
+    created_at: str
+    updated_at: str
+    finished_at: Optional[str]
+    project_name: str = ""
+    attachment_count: int = 0
+
+    @classmethod
+    def from_row(cls, row) -> "WorkItem":
+        keys = row.keys()
+        return cls(
+            id=row["id"],
+            project_id=row["project_id"],
+            type=row["type"],
+            title=row["title"],
+            description=row["description"] or "",
+            status=row["status"],
+            priority=row["priority"],
+            deadline=row["deadline"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            finished_at=row["finished_at"],
+            project_name=row["project_name"] if "project_name" in keys else "",
+            attachment_count=row["attachment_count"] if "attachment_count" in keys else 0,
+        )
+
+    @property
+    def is_completed(self) -> bool:
+        return self.status in COMPLETED_STATUSES
+
+    @property
+    def is_overdue(self) -> bool:
+        """是否超期：有截止日期、未完成且截止日期早于今天。"""
+        if not self.deadline or self.is_completed:
+            return False
+        from datetime import date
+        return self.deadline < date.today().isoformat()
+
+
+@dataclass
+class Attachment:
+    id: int
+    work_item_id: int
+    file_name: str
+    saved_path: str
+    file_size: int
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row) -> "Attachment":
+        return cls(row["id"], row["work_item_id"], row["file_name"],
+                   row["saved_path"], row["file_size"], row["created_at"])
