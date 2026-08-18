@@ -1,0 +1,41 @@
+# 知识卡导出索引文件
+schema_version: 1
+locale: zh-CN
+branch: master
+nodes_managed: true
+exported_at: "2026-08-18T01:54:13Z"
+modules:
+    "":
+        dir_name: Ache-Manager 桌面应用入口
+        title: Ache-Manager 桌面应用入口
+        scope:
+            - 计划书.md
+            - .gitignore
+            - pyproject.toml
+            - uv.lock
+            - main.py
+            - README.md
+        source_files: []
+        children:
+            - app_core
+        depends_on: []
+        related_to: []
+    app_core:
+        dir_name: Ache-Manager 应用核心包
+        title: Ache-Manager 应用核心包
+        scope:
+            - app/
+        source_files: []
+        children:
+            - app_core/core
+        depends_on: []
+        related_to: []
+    app_core/core:
+        dir_name: Ache-Manager 应用核心层（数据模型、业务逻辑与 PySide6 UI）
+        title: Ache-Manager 应用核心层（数据模型、业务逻辑与 PySide6 UI）
+        scope:
+            - app/
+        source_files: []
+        children: []
+        depends_on: []
+        related_to: []

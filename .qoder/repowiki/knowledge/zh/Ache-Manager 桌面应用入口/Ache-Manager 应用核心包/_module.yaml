@@ -1,0 +1,8 @@
+schema_version: 1
+module_path: app_core
+title: Ache-Manager 应用核心包
+scope:
+    - app/
+source_files: []
+depends_on: []
+related_to: []

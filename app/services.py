@@ -8,8 +8,8 @@ from typing import Optional
 from . import attachments as attachments_mod
 from . import repository
 from .models import (
-    COMPLETED_STATUSES, DEFAULT_STATUS, DOING_STATUSES, TYPE_STATUSES,
-    WorkItem, column_status_map,
+    COMPLETED_STATUSES, DEFAULT_STATUS, DOING_STATUSES, PRIORITY_LABELS,
+    STATUS_TO_COLUMN, TYPE_STATUSES, WorkItem, column_status_map,
 )
 
 
@@ -58,11 +58,10 @@ def create_work_item(project_id: int, type_: str, title: str, description: str =
     status = status or DEFAULT_STATUS[type_]
     if status not in TYPE_STATUSES[type_]:
         raise BusinessError("状态与类型不匹配")
-    item = repository.create_work_item(
+    # 活动时间轴仅记录状态修改，创建不写入 activity_log
+    return repository.create_work_item(
         project_id, type_, title, description, status, priority, deadline
     )
-    repository.log_activity(project_id, item.id, "created")
-    return item
 
 
 def update_work_item(item_id: int, title: str, description: str, priority: str,
@@ -78,9 +77,9 @@ def update_work_item(item_id: int, title: str, description: str, priority: str,
         item_id, title=title, description=description,
         priority=priority, deadline=deadline,
     )
+    # 非状态字段的修改不写入时间轴；状态变化由 change_status 记录
     if status != item.status:
         change_status(item_id, status)
-    repository.log_activity(item.project_id, item_id, "updated")
     return repository.get_work_item(item_id)
 
 
@@ -126,6 +125,82 @@ def move_item_to_column(item_id: int, column_key: str) -> WorkItem:
     if target == item.status:
         return item
     return change_status(item_id, target)
+
+
+def _convert_status_for_type(old_status: str, new_type: str) -> str:
+    """类型变更时，把旧状态按看板列映射为新类型的合法状态。
+
+    如 任务 doing → Bug fixing；已关闭的 Bug 改为需求/任务时
+    无法进入已关闭列，回落到该类型的完成状态（done）。
+    """
+    column = STATUS_TO_COLUMN.get(old_status)
+    target = column_status_map(column).get(new_type) if column else None
+    if target is None:
+        target = column_status_map("done").get(new_type)
+    return target
+
+
+def bulk_update_items(item_ids: list[int], column_key: Optional[str] = None,
+                      priority: Optional[str] = None,
+                      deadline_mode: str = "keep",
+                      deadline: Optional[str] = None,
+                      type_: Optional[str] = None) -> tuple[int, list[str]]:
+    """批量修改工作项：类型、状态（按看板列映射）、优先级、截止日期。
+
+    deadline_mode: keep=不修改 / set=设置为 deadline / clear=清除。
+    类型变更时旧状态自动映射为新类型的对应状态。
+    返回 (成功修改条数, 跳过原因列表)。状态变化照常写入活动时间轴。
+    """
+    if deadline_mode not in ("keep", "set", "clear"):
+        raise BusinessError("非法的截止日期模式")
+    if column_key is not None and not column_status_map(column_key):
+        raise BusinessError("未知的目标列")
+    if priority is not None and priority not in PRIORITY_LABELS:
+        raise BusinessError("未知的优先级")
+    if type_ is not None and type_ not in TYPE_STATUSES:
+        raise BusinessError(f"未知的工作项类型: {type_}")
+
+    modified = 0
+    errors: list[str] = []
+    for item_id in item_ids:
+        item = repository.get_work_item(item_id)
+        if item is None:
+            errors.append(f"工作项 #{item_id} 不存在")
+            continue
+
+        # 先校验目标列对生效类型（变更后的类型）是否允许，非法则整项跳过
+        effective_type = type_ if type_ is not None else item.type
+        target: Optional[str] = None
+        if column_key is not None:
+            target = column_status_map(column_key).get(effective_type)
+            if target is None:
+                errors.append(f"「{item.title}」：该类型不允许移动到此列")
+                continue
+
+        fields: dict = {}
+        if priority is not None:
+            fields["priority"] = priority
+        if deadline_mode == "set":
+            fields["deadline"] = deadline
+        elif deadline_mode == "clear":
+            fields["deadline"] = None
+        if type_ is not None and type_ != item.type:
+            fields["type"] = type_
+        if fields:
+            repository.update_work_item_fields(item_id, **fields)
+
+        current_status = item.status
+        if type_ is not None and type_ != item.type:
+            # 类型已变更：先把旧状态映射为新类型的合法状态
+            mapped = _convert_status_for_type(item.status, type_)
+            if mapped != current_status:
+                change_status(item_id, mapped)
+                current_status = mapped
+
+        if target is not None and target != current_status:
+            change_status(item_id, target)
+        modified += 1
+    return modified, errors
 
 
 def delete_work_item(item_id: int) -> None:

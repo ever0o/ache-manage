@@ -17,6 +17,7 @@ from .. import backup, notifier, repository, resource_path, services
 from ..models import PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER
 from ..theme import apply_theme
 from .board_view import BoardView
+from .bulk_edit_dialog import BulkEditDialog
 from .bulk_item_dialog import BulkItemDialog
 from .daily_view import DailyView
 from .dashboard_view import DashboardView
@@ -117,6 +118,7 @@ class MainWindow(QMainWindow):
             check.setChecked(True)
             check.toggled.connect(self._on_filter_changed)
             row2.addWidget(check)
+            self._type_checks[t] = check
         row2.addSpacing(8)
         row2.addWidget(QLabel("优先级"))
         self._priority_combo = QComboBox()
@@ -213,6 +215,7 @@ class MainWindow(QMainWindow):
         self._board.delete_requested.connect(self._delete_item)
         self._list.edit_requested.connect(self._edit_item)
         self._list.delete_requested.connect(self._delete_item)
+        self._list.bulk_edit_requested.connect(self._bulk_edit_items)
         self._projects_view.open_requested.connect(self.jump_to_project)
         self._projects_view.create_requested.connect(self._new_project)
         self._projects_view.edit_requested.connect(self._edit_project)
@@ -490,6 +493,35 @@ class MainWindow(QMainWindow):
             except services.BusinessError as exc:
                 QMessageBox.warning(self, "提示", str(exc))
             self.refresh_current()
+
+    def _bulk_edit_items(self, item_ids: list[int]) -> None:
+        items = [repository.get_work_item(i) for i in item_ids]
+        items = [i for i in items if i is not None]
+        if not items:
+            return
+        dlg = BulkEditDialog(items, parent=self)
+        if dlg.exec() != BulkEditDialog.Accepted:
+            return
+        data = dlg.get_data()
+        try:
+            modified, errors = services.bulk_update_items(
+                [i.id for i in items],
+                column_key=data["column"],
+                priority=data["priority"],
+                deadline_mode=data["deadline_mode"],
+                deadline=data["deadline"],
+                type_=data["type"],
+            )
+        except services.BusinessError as exc:
+            QMessageBox.warning(self, "提示", str(exc))
+            return
+        message = f"已修改 {modified} 个工作项"
+        if errors:
+            message += "，跳过 " + str(len(errors)) + " 项：\n" + "\n".join(errors[:10])
+            QMessageBox.warning(self, "批量修改", message)
+        else:
+            QMessageBox.information(self, "批量修改", message)
+        self.refresh_current()
 
     def _delete_item(self, item_id: int) -> None:
         item = repository.get_work_item(item_id)

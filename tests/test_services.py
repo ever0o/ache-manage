@@ -70,7 +70,22 @@ def test_status_flow_records_started_and_completed(db):
     item = _make_item(project)
     services.change_status(item.id, "doing")
     services.change_status(item.id, "done")
-    assert _actions(item.id) == ["created", "started", "completed"]
+    assert _actions(item.id) == ["started", "completed"]
+
+
+def test_timeline_only_records_status_changes(db):
+    """时间轴仅记录状态修改：创建与非状态编辑均不写入 activity_log。"""
+    project = _make_project()
+    item = _make_item(project)
+    assert _actions(item.id) == []
+    services.update_work_item(
+        item.id, "改标题", "改描述", "high", "2099-01-01", item.status
+    )
+    assert _actions(item.id) == []
+    services.update_work_item(
+        item.id, "改标题", "改描述", "high", "2099-01-01", "doing"
+    )
+    assert _actions(item.id) == ["started"]
 
 
 def test_backward_flow_records_reopened(db):
@@ -105,7 +120,7 @@ def test_bug_full_flow(db):
     for status in ("fixing", "resolved", "closed"):
         item = services.change_status(item.id, status)
     assert item.status == "closed"
-    assert _actions(item.id) == ["created", "started", "completed", "updated"]
+    assert _actions(item.id) == ["started", "completed", "updated"]
 
 
 # ---------- 看板拖拽规则 ----------
@@ -212,3 +227,102 @@ def test_update_work_item_changes_fields_and_status(db):
     assert updated.deadline == "2099-01-01"
     assert updated.status == "doing"
     assert "started" in _actions(item.id)
+
+
+# ---------- 批量修改 ----------
+
+def test_bulk_update_priority_and_deadline(db):
+    project = _make_project()
+    a = _make_item(project, type_="task", title="甲")
+    b = _make_item(project, type_="requirement", title="乙")
+    modified, errors = services.bulk_update_items(
+        [a.id, b.id], priority="urgent",
+        deadline_mode="set", deadline="2099-12-31",
+    )
+    assert (modified, errors) == (2, [])
+    for item in (repository.get_work_item(a.id), repository.get_work_item(b.id)):
+        assert item.priority == "urgent"
+        assert item.deadline == "2099-12-31"
+    # 非状态修改不写入时间轴
+    assert _actions(a.id) == [] and _actions(b.id) == []
+
+
+def test_bulk_update_status_maps_by_type(db):
+    """批量移到「已完成」列：任务→done，Bug→resolved，并记录状态变更。"""
+    project = _make_project()
+    task = _make_item(project, type_="task")
+    bug = _make_item(project, type_="bug")
+    modified, errors = services.bulk_update_items([task.id, bug.id], column_key="done")
+    assert (modified, errors) == (2, [])
+    assert repository.get_work_item(task.id).status == "done"
+    assert repository.get_work_item(bug.id).status == "resolved"
+    assert _actions(task.id) == ["completed"]
+    assert _actions(bug.id) == ["completed"]
+
+
+def test_bulk_update_closed_column_skips_non_bug(db):
+    project = _make_project()
+    task = _make_item(project, type_="task")
+    bug = _make_item(project, type_="bug")
+    modified, errors = services.bulk_update_items([task.id, bug.id], column_key="closed")
+    assert modified == 1
+    assert len(errors) == 1
+    assert repository.get_work_item(task.id).status == "todo"
+    assert repository.get_work_item(bug.id).status == "closed"
+
+
+def test_bulk_update_clear_deadline(db):
+    project = _make_project()
+    item = _make_item(project, deadline="2099-01-01")
+    modified, errors = services.bulk_update_items([item.id], deadline_mode="clear")
+    assert (modified, errors) == (1, [])
+    assert repository.get_work_item(item.id).deadline is None
+
+
+def test_bulk_update_type_maps_status(db):
+    """批量改类型：旧状态自动映射为新类型的对应状态。"""
+    project = _make_project()
+    task = _make_item(project, type_="task", status="doing")
+    req_done = _make_item(project, type_="requirement", title="已完成需求",
+                          status="done")
+    modified, errors = services.bulk_update_items(
+        [task.id, req_done.id], type_="bug"
+    )
+    assert (modified, errors) == (2, [])
+    task_after = repository.get_work_item(task.id)
+    assert task_after.type == "bug" and task_after.status == "fixing"
+    req_after = repository.get_work_item(req_done.id)
+    assert req_after.type == "bug" and req_after.status == "resolved"
+
+
+def test_bulk_update_type_closed_bug_falls_back_to_done(db):
+    """已关闭的 Bug 改为任务时回落到完成状态 done。"""
+    project = _make_project()
+    bug = _make_item(project, type_="bug", status="closed")
+    modified, errors = services.bulk_update_items([bug.id], type_="task")
+    assert (modified, errors) == (1, [])
+    after = repository.get_work_item(bug.id)
+    assert after.type == "task" and after.status == "done"
+
+
+def test_bulk_update_type_with_same_status_no_timeline(db):
+    """需求→任务且映射后状态不变（done）：不写入时间轴。"""
+    project = _make_project()
+    req = _make_item(project, type_="requirement", status="done")
+    modified, errors = services.bulk_update_items([req.id], type_="task")
+    assert (modified, errors) == (1, [])
+    after = repository.get_work_item(req.id)
+    assert after.type == "task" and after.status == "done"
+    assert _actions(req.id) == []
+
+
+def test_bulk_update_type_and_column_combined(db):
+    """同时改类型与目标列：列映射基于变更后的类型。"""
+    project = _make_project()
+    bug = _make_item(project, type_="bug")  # open
+    modified, errors = services.bulk_update_items(
+        [bug.id], type_="task", column_key="done"
+    )
+    assert (modified, errors) == (1, [])
+    after = repository.get_work_item(bug.id)
+    assert after.type == "task" and after.status == "done"

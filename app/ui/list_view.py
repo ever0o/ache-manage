@@ -5,8 +5,8 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QLabel, QMenu, QTableView, QVBoxLayout,
-    QWidget,
+    QAbstractItemView, QHBoxLayout, QLabel, QMenu, QPushButton, QTableView,
+    QVBoxLayout, QWidget,
 )
 from PySide6.QtGui import QStandardItem, QStandardItemModel
 
@@ -21,6 +21,7 @@ ROLE_ITEM_ID = Qt.UserRole
 class ListView(QWidget):
     edit_requested = Signal(int)
     delete_requested = Signal(int)
+    bulk_edit_requested = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -28,20 +29,34 @@ class ListView(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        bar = QHBoxLayout()
         self._summary = QLabel("")
+        bar.addWidget(self._summary)
+        bar.addStretch(1)
+        self._selection_label = QLabel("")
+        bar.addWidget(self._selection_label)
+        self._bulk_btn = QPushButton("批量修改")
+        self._bulk_btn.setEnabled(False)
+        self._bulk_btn.clicked.connect(
+            lambda: self.bulk_edit_requested.emit(self.selected_item_ids())
+        )
+        bar.addWidget(self._bulk_btn)
         self._model = QStandardItemModel(0, len(COLUMNS))
         self._model.setHorizontalHeaderLabels(COLUMNS)
         self._table = QTableView()
         self._table.setModel(self._model)
         self._table.setSortingEnabled(True)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self._table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self._table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.verticalHeader().setVisible(False)
         self._table.doubleClicked.connect(self._on_double_click)
         self._table.setContextMenuPolicy(Qt.CustomContextMenu)
         self._table.customContextMenuRequested.connect(self._on_context_menu)
-        layout.addWidget(self._summary)
+        self._table.selectionModel().selectionChanged.connect(
+            lambda *_args: self._refresh_selection()
+        )
+        layout.addLayout(bar)
         layout.addWidget(self._table, 1)
 
     # ---------- 数据 ----------
@@ -72,12 +87,25 @@ class ListView(QWidget):
         self._table.setColumnWidth(2, 80)
         self._table.setColumnWidth(3, 70)
         self._table.setColumnWidth(4, 100)
+        self._refresh_selection()
+
+    def selected_item_ids(self) -> list[int]:
+        """当前选中行的工作项 id 列表（多选）。"""
+        ids: list[int] = []
+        for index in self._table.selectionModel().selectedRows():
+            item_id = self._model.item(index.row(), 0).data(ROLE_ITEM_ID)
+            if item_id is not None:
+                ids.append(item_id)
+        return ids
+
+    def _refresh_selection(self) -> None:
+        count = len(self.selected_item_ids())
+        self._bulk_btn.setEnabled(count > 0)
+        self._selection_label.setText(f"已选 {count} 项" if count else "")
 
     def _selected_item_id(self) -> int | None:
-        indexes = self._table.selectionModel().selectedRows()
-        if not indexes:
-            return None
-        return self._model.item(indexes[0].row(), 0).data(ROLE_ITEM_ID)
+        ids = self.selected_item_ids()
+        return ids[0] if ids else None
 
     # ---------- 交互 ----------
 
@@ -87,14 +115,20 @@ class ListView(QWidget):
             self.edit_requested.emit(item_id)
 
     def _on_context_menu(self, pos) -> None:
-        item_id = self._selected_item_id()
-        if item_id is None:
+        ids = self.selected_item_ids()
+        if not ids:
             return
         menu = QMenu(self)
+        if len(ids) > 1:
+            bulk_action = menu.addAction(f"批量修改所选项（{len(ids)}）")
+            chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
+            if chosen == bulk_action:
+                self.bulk_edit_requested.emit(ids)
+            return
         edit_action = menu.addAction("编辑")
         delete_action = menu.addAction("删除")
         chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
         if chosen == edit_action:
-            self.edit_requested.emit(item_id)
+            self.edit_requested.emit(ids[0])
         elif chosen == delete_action:
-            self.delete_requested.emit(item_id)
+            self.delete_requested.emit(ids[0])

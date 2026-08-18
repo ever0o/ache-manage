@@ -1,0 +1,13 @@
+schema_version: 1
+module_path: ""
+title: Ache-Manager 桌面应用入口
+scope:
+    - 计划书.md
+    - .gitignore
+    - pyproject.toml
+    - uv.lock
+    - main.py
+    - README.md
+source_files: []
+depends_on: []
+related_to: []
