@@ -1,6 +1,6 @@
 schema_version: 1
 module_path: ""
-title: Ache-Manager 桌面应用入口
+title: ache-manager 桌面应用根工程
 scope:
     - 计划书.md
     - .gitignore

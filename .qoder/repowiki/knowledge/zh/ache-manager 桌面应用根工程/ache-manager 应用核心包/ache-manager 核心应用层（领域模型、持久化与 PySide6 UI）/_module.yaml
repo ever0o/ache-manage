@@ -1,6 +1,6 @@
 schema_version: 1
 module_path: app_core/core
-title: Ache-Manager 应用核心层（数据模型、业务逻辑与 PySide6 UI）
+title: ache-manager 核心应用层（领域模型、持久化与 PySide6 UI）
 scope:
     - app/
 source_files: []
