@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""services 核心逻辑单元测试：状态流转、activity_log、finished_at、看板规则。"""
+"""services 核心逻辑单元测试：状态流转、activity_log、started_at/finished_at、看板规则。"""
 from __future__ import annotations
 
 from datetime import date
@@ -114,6 +114,31 @@ def test_finished_at_set_and_cleared(db):
     assert item.finished_at is None
 
 
+def test_started_at_set_and_cleared(db):
+    """拖入进行中记录开始时间；退回待处理清除；流向已完成时保留。"""
+    project = _make_project()
+    item = _make_item(project)
+    assert item.started_at is None
+    item = services.change_status(item.id, "doing")
+    assert item.started_at is not None
+    item = services.change_status(item.id, "done")
+    assert item.started_at is not None and item.finished_at is not None
+
+    item = services.change_status(item.id, "todo")
+    assert item.started_at is None
+
+
+def test_started_at_bug_flow(db):
+    """Bug：open→fixing 记录开始时间，resolved/closed 后保留。"""
+    project = _make_project()
+    item = _make_item(project, type_="bug")
+    assert item.started_at is None
+    item = services.change_status(item.id, "fixing")
+    assert item.started_at is not None
+    item = services.change_status(item.id, "resolved")
+    assert item.started_at is not None
+
+
 def test_bug_full_flow(db):
     project = _make_project()
     item = _make_item(project, type_="bug")
@@ -158,6 +183,37 @@ def test_move_task_to_done_column(db):
 
 
 # ---------- 统计口径 ----------
+
+def test_day_summary_only_projects_with_activity(db):
+    """当日总结：按项目统计开始/完成，无动态的项目不展示。"""
+    a = _make_project("项目A")
+    b = _make_project("项目B")
+    t1 = _make_item(a, title="甲")
+    t2 = _make_item(a, title="乙")
+    services.change_status(t1.id, "doing")     # started
+    services.change_status(t2.id, "doing")     # started
+    services.change_status(t2.id, "done")      # completed
+    _make_item(b, title="无动态")
+
+    rows = repository.day_summary(_today())
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["project_name"] == "项目A"
+    assert r["started"] == 2 and r["completed"] == 1
+    assert repository.day_summary("2000-01-01") == []
+
+
+# ---------- 每日心情 ----------
+
+def test_mood_crud(db):
+    assert repository.latest_mood() is None
+    repository.create_mood("今天状态不错")
+    m2 = repository.create_mood("有点累")
+    assert repository.latest_mood().content == "有点累"
+    assert [m.content for m in repository.list_moods()] == ["有点累", "今天状态不错"]
+    repository.delete_mood(m2.id)
+    assert repository.latest_mood().content == "今天状态不错"
+
 
 def test_completed_counts_aggregation(db):
     project = _make_project()

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""业务层：状态流转校验、activity_log 自动记录、finished_at 维护等。"""
+"""业务层：状态流转校验、activity_log 自动记录、started_at/finished_at 维护等。"""
 from __future__ import annotations
 
 from datetime import datetime
@@ -9,7 +9,8 @@ from . import attachments as attachments_mod
 from . import repository
 from .models import (
     COMPLETED_STATUSES, DEFAULT_STATUS, DOING_STATUSES, PRIORITY_LABELS,
-    STATUS_TO_COLUMN, TYPE_STATUSES, WorkItem, column_status_map,
+    STATUS_TO_COLUMN, TODO_STATUSES, TYPE_STATUSES, WorkItem,
+    column_status_map,
 )
 
 
@@ -84,7 +85,7 @@ def update_work_item(item_id: int, title: str, description: str, priority: str,
 
 
 def change_status(item_id: int, new_status: str) -> WorkItem:
-    """状态流转：校验合法性，维护 finished_at，记录 activity_log。"""
+    """状态流转：校验合法性，维护 started_at/finished_at，记录 activity_log。"""
     item = repository.get_work_item(item_id)
     if item is None:
         raise BusinessError("工作项不存在")
@@ -94,12 +95,20 @@ def change_status(item_id: int, new_status: str) -> WorkItem:
     if new_status not in TYPE_STATUSES[item.type]:
         raise BusinessError("非法状态流转")
 
+    now = datetime.now().isoformat(timespec="seconds")
+    # 开始时间：进入进行中时记录；退回待处理时清除；流向完成时保留以便计算耗时
+    started_at = item.started_at
+    if new_status in DOING_STATUSES and old_status not in DOING_STATUSES:
+        started_at = now
+    elif new_status in TODO_STATUSES:
+        started_at = None
+
     finished_at = item.finished_at
     if new_status in COMPLETED_STATUSES:
-        finished_at = datetime.now().isoformat(timespec="seconds")
+        finished_at = now
     elif old_status in COMPLETED_STATUSES:
         finished_at = None
-    repository.set_status(item_id, new_status, finished_at)
+    repository.set_status(item_id, new_status, finished_at, started_at)
 
     # 自动记录每日进度
     if new_status in DOING_STATUSES and old_status not in DOING_STATUSES:

@@ -30,6 +30,52 @@ ACTION_FILTERS = [("全部动作", ""), ("仅开始", "started"), ("仅完成", 
                   ("仅重开", "reopened"), ("仅更新", "updated")]
 WEEKDAYS = "一二三四五六日"
 MAX_ENTRIES_PER_DAY = 30
+SPAN_CELL_PAD = 28     # 单元格宽度余量：左右 padding + 加粗字体缓冲
+
+
+def _fmt_point(value: str | None) -> str:
+    """ISO 时间戳 → MM-DD HH:MM，如 2026-08-24T17:33:39 → 08-24 17:33。"""
+    return value[5:16].replace("T", " ") if value else ""
+
+
+def _span_cell(caption: str, value: str, kind: str) -> QLabel:
+    """单个时间属性单元格：属性名与时间戳同行带底色，kind 区分开始/结束。"""
+    label = QLabel(f"{caption} {value}")
+    label.setObjectName("spanCell")
+    label.setProperty("kind", kind)
+    label.setAlignment(Qt.AlignCenter)
+    return label
+
+
+def _build_span(entry) -> QWidget | None:
+    """开始/结束时间属性列：列宽按内容计算避免截断；仅一个时间时占满两列居中。"""
+    started = _fmt_point(entry["started_at"])
+    finished = _fmt_point(entry["finished_at"])
+    if not started and not finished:
+        return None
+    wrap = QWidget()
+    row = QHBoxLayout(wrap)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(8)
+    if started and finished:
+        a = _span_cell("开始", started, "started")
+        b = _span_cell("结束", finished, "finished")
+        # 两列等宽对齐：取较宽内容 + 余量，保证时间戳完整显示
+        fm = a.fontMetrics()
+        width = max(fm.horizontalAdvance(a.text()),
+                    fm.horizontalAdvance(b.text())) + SPAN_CELL_PAD
+        a.setFixedWidth(width)
+        b.setFixedWidth(width)
+        row.addWidget(a)
+        row.addWidget(b)
+    else:
+        caption, value, kind = (("开始", started, "started") if started
+                                else ("结束", finished, "finished"))
+        cell = _span_cell(caption, value, kind)
+        width = cell.fontMetrics().horizontalAdvance(cell.text()) + SPAN_CELL_PAD
+        cell.setFixedWidth(width * 2 + 8)   # 占满两列宽度并居中
+        row.addWidget(cell)
+    return wrap
 
 
 class _TimelineDot(QWidget):
@@ -94,8 +140,8 @@ class _DayNode(QFrame):
         card = QFrame()
         card.setObjectName("timelineCard")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(10, 6, 10, 6)
-        card_layout.setSpacing(4)
+        card_layout.setContentsMargins(10, 8, 10, 8)
+        card_layout.setSpacing(10)
 
         counts = {"started": 0, "completed": 0, "reopened": 0, "updated": 0}
         for e in entries:
@@ -114,23 +160,44 @@ class _DayNode(QFrame):
         head_row.addWidget(summary)
         card_layout.addLayout(head_row)
 
-        for e in entries[:MAX_ENTRIES_PER_DAY]:
+        # 同一工作项当天多次状态变更合并为一行，不再按状态拆分多行；
+        # 开始/完成改用 started_at/finished_at 展示，不再显示动作标签
+        rows: list[dict] = []
+        by_id: dict[int, dict] = {}
+        for e in entries:
+            row = by_id.get(e["work_item_id"])
+            if row is None:
+                row = {"entry": e, "actions": [], "time": e["created_at"]}
+                by_id[e["work_item_id"]] = row
+                rows.append(row)
+            else:
+                row["time"] = e["created_at"]  # entries 时间倒序，最终为当天最早改动
+            if (e["action"] not in ("started", "completed")
+                    and e["action"] not in row["actions"]):
+                row["actions"].append(e["action"])
+
+        for row in rows[:MAX_ENTRIES_PER_DAY]:
+            e = row["entry"]
             entry_row = QHBoxLayout()
             entry_row.setSpacing(6)
-            time_label = QLabel((e["created_at"] or "")[11:16])
+            time_label = QLabel((row["time"] or "")[11:16])
             time_label.setObjectName("timelineTime")
-            tag = QLabel(ACTION_LABELS.get(e["action"], e["action"]))
-            tag.setObjectName("actionTag")
-            tag.setProperty("action", e["action"])
+            entry_row.addWidget(time_label)
+            for action in row["actions"]:
+                tag = QLabel(ACTION_LABELS.get(action, action))
+                tag.setObjectName("actionTag")
+                tag.setProperty("action", action)
+                entry_row.addWidget(tag)
             type_label = TYPE_LABELS.get(e["type"], e["type"])
             text = QLabel(f"[{e['project_name']}]（{type_label}）{e['title']}")
             text.setWordWrap(True)
-            entry_row.addWidget(time_label)
-            entry_row.addWidget(tag)
             entry_row.addWidget(text, 1)
+            span = _build_span(e)
+            if span is not None:
+                entry_row.addWidget(span)
             card_layout.addLayout(entry_row)
-        if len(entries) > MAX_ENTRIES_PER_DAY:
-            more = QLabel(f"…以及另外 {len(entries) - MAX_ENTRIES_PER_DAY} 条改动")
+        if len(rows) > MAX_ENTRIES_PER_DAY:
+            more = QLabel(f"…以及另外 {len(rows) - MAX_ENTRIES_PER_DAY} 个工作项")
             more.setObjectName("timelineMeta")
             card_layout.addWidget(more)
 

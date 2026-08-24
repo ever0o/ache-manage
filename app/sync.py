@@ -15,7 +15,8 @@ from . import database, repository
 CONFIG_PATH = database.APP_DIR / "sync_config.json"
 DATA_SUBDIR = "data"
 # 导入顺序：先主表后从表，满足外键依赖
-IMPORT_ORDER = ["users", "projects", "work_items", "activity_log", "attachments"]
+IMPORT_ORDER = ["users", "projects", "work_items", "activity_log",
+                "attachments", "moods"]
 
 DEFAULT_CONFIG = {
     "repo_dir": str(database.APP_DIR / "sync-repo"),

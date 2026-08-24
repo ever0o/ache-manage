@@ -121,8 +121,36 @@ win._daily._action_combo.setCurrentIndex(0)
 win._daily._range_combo.setCurrentIndex(1)
 app.processEvents()
 
+# 回归：时间轴同一工作项合并为一行（任务一 开始+完成 不再拆成两行），
+# 行内展示开始/结束时间属性列，不再显示开始/完成动作标签
+from PySide6.QtWidgets import QLabel as _QLabel
+# 仅统计当前布局中的时间轴节点（排除 deleteLater 待回收的旧节点）
+_tl = win._daily._timeline_layout
+_nodes = [
+    _tl.itemAt(i).widget() for i in range(_tl.count())
+    if _tl.itemAt(i).widget() is not None
+]
+span_texts = [w.text() for n in _nodes for w in n.findChildren(_QLabel)]
+assert any(t.startswith("开始 ") for t in span_texts)      # 开始时间属性列
+assert any(t.startswith("结束 ") for t in span_texts)      # 结束时间属性列
+from datetime import date as _d2
+assert any(_d2.today().strftime("%m-%d") in t for t in span_texts)
+assert sum(1 for t in span_texts if "任务一" in t) == 1
+assert all(
+    w.property("action") not in ("started", "completed")
+    for n in _nodes for w in n.findChildren(_QLabel)
+    if w.objectName() == "actionTag"
+)
+
 win.navigate("dashboard")   # 仪表盘（含热力图）
 app.processEvents()
+
+# 热力图悬停总结：provider 返回当日各项目开始/完成（无动态返回空串）
+from datetime import date as _date
+summary = win._dashboard._heatmap._summary_provider
+text = summary(_date.today().isoformat())
+assert "演示项目" in text and "开始" in text and "完成" in text
+assert summary("2000-01-01") == ""
 
 # 过滤与泳道分组
 win._grouping_combo.setCurrentIndex(1)

@@ -20,7 +20,7 @@ from .board_view import BoardView
 from .bulk_edit_dialog import BulkEditDialog
 from .bulk_item_dialog import BulkItemDialog
 from .daily_view import DailyView
-from .dashboard_view import DashboardView
+from .dashboard_view import DashboardView, format_day_summary
 from .list_view import ListView
 from .project_dialog import ProjectDialog
 from .projects_view import ProjectsView
@@ -165,6 +165,15 @@ class MainWindow(QMainWindow):
         self._nav_list.addItem("每日进度")
         self._nav_list.addItem("项目管理")
         self._nav_list.addItem("同步管理")
+        # 高度刚好容纳全部导航项：QListWidget 默认垂直方向 Expanding，
+        # 窗口被压矮时会被布局压缩，从而出现纵向滚动条；固定高度后永不出现
+        self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._nav_list.setFixedHeight(
+            sum(self._nav_list.sizeHintForRow(i)
+                for i in range(self._nav_list.count()))
+            + 2 * self._nav_list.frameWidth() + 2
+        )
         self._nav_list.setCurrentRow(0)
         self._nav_list.currentRowChanged.connect(self._on_nav_changed)
         side.addWidget(self._nav_list)
@@ -209,6 +218,10 @@ class MainWindow(QMainWindow):
         self._dashboard.edit_profile_requested.connect(self._edit_profile)
         self._dashboard.edit_item_requested.connect(self._edit_item)
         self._dashboard.jump_project_requested.connect(self.jump_to_project)
+        # 热力图悬停提示：当日各项目开始/完成总结（无动态的项目不展示）
+        self._dashboard.set_summary_provider(
+            lambda day: format_day_summary(repository.day_summary(day))
+        )
         self._daily.filter_changed.connect(self._on_daily_filter_changed)
         self._board.item_moved.connect(self._on_item_moved)
         self._board.edit_requested.connect(self._edit_item)

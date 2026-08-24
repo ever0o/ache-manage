@@ -8,7 +8,8 @@ from typing import Optional
 
 from . import database
 from .models import (
-    Attachment, COMPLETED_STATUSES, PRIORITY_ORDER, Project, User, WorkItem,
+    Attachment, COMPLETED_STATUSES, DOING_STATUSES, Mood, PRIORITY_ORDER,
+    Project, User, WorkItem,
 )
 
 PRIORITY_RANK = {p: i for i, p in enumerate(PRIORITY_ORDER)}
@@ -164,13 +165,14 @@ def create_work_item(project_id: int, type_: str, title: str, description: str =
     conn = database.get_conn()
     now = _now()
     finished = now if status in COMPLETED_STATUSES else None
+    started = now if status in DOING_STATUSES or status in COMPLETED_STATUSES else None
     cur = conn.execute(
         """INSERT INTO work_items
            (project_id, type, title, description, status, priority, deadline,
-            created_at, updated_at, finished_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            created_at, updated_at, finished_at, started_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (project_id, type_, title, description, status, priority, deadline,
-         now, now, finished),
+         now, now, finished, started),
     )
     conn.commit()
     return get_work_item(cur.lastrowid)
@@ -190,11 +192,12 @@ def update_work_item_fields(item_id: int, **fields) -> None:
     conn.commit()
 
 
-def set_status(item_id: int, status: str, finished_at: Optional[str]) -> None:
+def set_status(item_id: int, status: str, finished_at: Optional[str],
+               started_at: Optional[str]) -> None:
     conn = database.get_conn()
     conn.execute(
-        "UPDATE work_items SET status=?, finished_at=?, updated_at=? WHERE id=?",
-        (status, finished_at, _now(), item_id),
+        "UPDATE work_items SET status=?, finished_at=?, started_at=?, updated_at=? WHERE id=?",
+        (status, finished_at, started_at, _now(), item_id),
     )
     conn.commit()
 
@@ -248,8 +251,9 @@ def activity_entries_between(start_day: str, end_day: str,
                              action: Optional[str] = None) -> list:
     """日期范围内全部活动记录（按天倒序、天内时间倒序）。"""
     sql = """
-        SELECT al.occurred_on, al.action, al.created_at, w.title, w.type,
-               p.name AS project_name
+        SELECT al.occurred_on, al.action, al.created_at, al.work_item_id,
+               w.title, w.type,
+               p.name AS project_name, w.started_at, w.finished_at
         FROM activity_log al
         JOIN work_items w ON w.id = al.work_item_id
         JOIN projects p ON p.id = w.project_id
@@ -293,6 +297,21 @@ def count_completed_between(start_day: str, end_day: str) -> int:
         (start_day, end_day),
     ).fetchone()
     return row["cnt"] if row else 0
+
+
+def day_summary(day: str) -> list:
+    """某日各项目开始/完成数量（仅含有动态的项目，已删除项自动忽略）。"""
+    sql = """
+        SELECT p.name AS project_name,
+               COUNT(DISTINCT CASE WHEN al.action='started' THEN al.work_item_id END) AS started,
+               COUNT(DISTINCT CASE WHEN al.action='completed' THEN al.work_item_id END) AS completed
+        FROM activity_log al
+        JOIN projects p ON p.id = al.project_id
+        WHERE al.occurred_on = ? AND al.action IN ('started', 'completed')
+        GROUP BY al.project_id
+        ORDER BY started + completed DESC, p.name
+    """
+    return database.get_conn().execute(sql, (day,)).fetchall()
 
 
 # ---------- 统计（仪表盘） ----------
@@ -355,6 +374,41 @@ def delete_attachment_row(attachment_id: int) -> None:
     conn.commit()
 
 
+# ---------- 每日心情 ----------
+
+def create_mood(content: str) -> Mood:
+    conn = database.get_conn()
+    cur = conn.execute(
+        "INSERT INTO moods(content, created_at) VALUES (?,?)",
+        (content, _now()),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM moods WHERE id=?", (cur.lastrowid,)
+    ).fetchone()
+    return Mood.from_row(row)
+
+
+def latest_mood() -> Optional[Mood]:
+    row = database.get_conn().execute(
+        "SELECT * FROM moods ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return Mood.from_row(row) if row else None
+
+
+def list_moods(limit: int = 20) -> list[Mood]:
+    rows = database.get_conn().execute(
+        "SELECT * FROM moods ORDER BY id DESC LIMIT ?", (limit,)
+    ).fetchall()
+    return [Mood.from_row(r) for r in rows]
+
+
+def delete_mood(mood_id: int) -> None:
+    conn = database.get_conn()
+    conn.execute("DELETE FROM moods WHERE id=?", (mood_id,))
+    conn.commit()
+
+
 # ---------- 设置 ----------
 
 def get_setting(key: str, default: str = "") -> str:
@@ -376,7 +430,8 @@ def set_setting(key: str, value: str) -> None:
 
 # ---------- 全量导出 / 合并导入（Git 多端同步） ----------
 
-SYNC_TABLES = ("users", "projects", "work_items", "activity_log", "attachments")
+SYNC_TABLES = ("users", "projects", "work_items", "activity_log",
+               "attachments", "moods")
 
 
 def export_table(table: str) -> list[dict]:

@@ -9,7 +9,7 @@ APP_DIR = Path.home() / ".ache-manager"
 DEFAULT_DB_PATH = APP_DIR / "ache.db"
 
 # 当前数据库结构版本；新增迁移时递增，并在 MIGRATIONS 中追加脚本
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 3
 
 MIGRATIONS = {
     1: [
@@ -63,6 +63,16 @@ MIGRATIONS = {
         "CREATE INDEX IF NOT EXISTS idx_work_items_project ON work_items(project_id)",
         "CREATE INDEX IF NOT EXISTS idx_activity_date ON activity_log(occurred_on)",
         "CREATE INDEX IF NOT EXISTS idx_attachments_item ON attachments(work_item_id)",
+    ],
+    2: [
+        """CREATE TABLE IF NOT EXISTS moods (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )""",
+    ],
+    3: [
+        "ALTER TABLE work_items ADD COLUMN started_at TEXT",
     ],
 }
 

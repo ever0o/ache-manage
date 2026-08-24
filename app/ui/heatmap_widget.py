@@ -25,7 +25,15 @@ class HeatmapWidget(QWidget):
         self._start: date = date.today()
         self._end: date = date.today()
         self._cells: list[tuple[date, QRect]] = []
+        self._summary_provider = None
         self.setMinimumHeight(7 * (CELL + GAP) + 24)
+        # 必须开启鼠标追踪，否则不按下鼠标时收不到 mouseMoveEvent，悬停提示不会触发
+        self.setMouseTracking(True)
+
+    def set_summary_provider(self, provider) -> None:
+        """设置 日期→当日总结文本 的回调，返回空串表示当日无总结；
+        悬停时在 tooltip 中追加展示。"""
+        self._summary_provider = provider
 
     def set_counts(self, counts: dict[str, int], months: int = 12) -> None:
         self._counts = counts
@@ -102,15 +110,24 @@ class HeatmapWidget(QWidget):
                 painter.drawText(rect.x(), 14, f"{d.month}月")
         painter.end()
 
-    def mouseMoveEvent(self, event) -> None:
-        pos = event.position().toPoint()
+    def _cell_at(self, pos):
         for d, rect in self._cells:
             if rect.contains(pos):
-                count = self._counts.get(d.isoformat(), 0)
-                QToolTip.showText(
-                    self.mapToGlobal(rect.center()),
-                    f"{d.isoformat()} 完成 {count} 项", self,
-                )
-                return
-        QToolTip.hideText()
-        super().mouseMoveEvent(event)
+                return d, rect
+        return None
+
+    def mouseMoveEvent(self, event) -> None:
+        hit = self._cell_at(event.position().toPoint())
+        if hit is None:
+            QToolTip.hideText()
+            super().mouseMoveEvent(event)
+            return
+        d, rect = hit
+        day = d.isoformat()
+        count = self._counts.get(day, 0)
+        text = f"{day} 完成 {count} 项"
+        if self._summary_provider is not None:
+            detail = self._summary_provider(day)
+            if detail:
+                text += "\n" + detail
+        QToolTip.showText(self.mapToGlobal(rect.center()), text, self)

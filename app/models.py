@@ -35,6 +35,7 @@ DEFAULT_STATUS = {"requirement": "todo", "task": "todo", "bug": "open"}
 # 统一"完成"统计口径
 COMPLETED_STATUSES = {"done", "resolved", "closed"}
 DOING_STATUSES = {"doing", "fixing"}
+TODO_STATUSES = {"todo", "open"}
 
 # ---------- 看板列定义 ----------
 # 每项为 (列 key, 列标题, 各类型拖入该列后的目标状态)；None 表示该类型禁止拖入此列
@@ -106,6 +107,7 @@ class WorkItem:
     created_at: str
     updated_at: str
     finished_at: Optional[str]
+    started_at: Optional[str] = None
     project_name: str = ""
     attachment_count: int = 0
 
@@ -124,6 +126,7 @@ class WorkItem:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             finished_at=row["finished_at"],
+            started_at=row["started_at"] if "started_at" in keys else None,
             project_name=row["project_name"] if "project_name" in keys else "",
             attachment_count=row["attachment_count"] if "attachment_count" in keys else 0,
         )
@@ -154,3 +157,15 @@ class Attachment:
     def from_row(cls, row) -> "Attachment":
         return cls(row["id"], row["work_item_id"], row["file_name"],
                    row["saved_path"], row["file_size"], row["created_at"])
+
+
+@dataclass
+class Mood:
+    """每日心情动态。"""
+    id: int
+    content: str
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row) -> "Mood":
+        return cls(row["id"], row["content"], row["created_at"])

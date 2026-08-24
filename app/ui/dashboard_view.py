@@ -7,8 +7,8 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QFrame, QGroupBox, QHBoxLayout, QLabel, QPushButton, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QFrame, QGroupBox, QHBoxLayout, QLabel, QPushButton,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..models import (
@@ -17,6 +17,16 @@ from ..models import (
 from .heatmap_widget import HeatmapWidget
 
 LIST_COLUMNS = ["所属项目", "类型", "标题", "状态", "优先级", "截止日期"]
+
+
+def format_day_summary(rows: list) -> str:
+    """当日总结文本（tooltip 用）；rows 仅包含有动态的项目，无则返回空串。"""
+    if not rows:
+        return ""
+    return "\n".join(
+        f"{r['project_name']}：开始 {r['started']} 项，完成 {r['completed']} 项"
+        for r in rows
+    )
 
 
 def make_avatar_pixmap(user: User | None, size: int = 64) -> QPixmap:
@@ -78,6 +88,7 @@ class DashboardView(QWidget):
         edit_btn = QPushButton("编辑资料")
         edit_btn.clicked.connect(self.edit_profile_requested.emit)
         card_layout.addWidget(edit_btn, alignment=Qt.AlignTop)
+
         card_layout.addStretch(1)
 
         # 统计概览
@@ -94,6 +105,7 @@ class DashboardView(QWidget):
             box.addWidget(value)
             box.addWidget(caption)
             wrap = QWidget()
+            wrap.setObjectName("cardInner")
             wrap.setLayout(box)
             card_layout.addWidget(wrap)
             self._stat_labels[key] = value
@@ -171,6 +183,10 @@ class DashboardView(QWidget):
         self._table.setColumnWidth(4, 70)
 
         self._heatmap.set_counts(heatmap_counts or {}, months=12)
+
+    def set_summary_provider(self, provider) -> None:
+        """转发给热力图：悬停时在 tooltip 展示当日各项目开始/完成总结。"""
+        self._heatmap.set_summary_provider(provider)
 
     # ---------- 交互 ----------
 

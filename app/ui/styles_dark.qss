@@ -121,6 +121,8 @@ QFrame#userCard {
 }
 QLabel#userName { font-size: 14pt; font-weight: bold; }
 QLabel#userTitle { color: #8a94a1; }
+/* 用户卡内部容器：透明，避免全局深色底透出形成色块 */
+QWidget#cardInner { background: transparent; }
 QLabel#statValue { font-size: 16pt; font-weight: bold; color: #4da3f5; }
 QLabel#statCaption { color: #8a94a1; font-size: 9pt; }
 QLabel#avatarPreview {
@@ -234,6 +236,9 @@ QLabel#actionTag[action="started"] { background: #3b82f6; }
 QLabel#actionTag[action="completed"] { background: #22c55e; }
 QLabel#actionTag[action="reopened"] { background: #f59e0b; }
 QLabel#actionTag[action="updated"] { background: #94a3b8; }
+QLabel#spanCell { border-radius: 4px; padding: 2px 6px; font-size: 9pt; font-weight: bold; }
+QLabel#spanCell[kind="started"] { background: #1e3a5f; color: #93c5fd; }
+QLabel#spanCell[kind="finished"] { background: #17422c; color: #86efac; }
 
 /* ---------- 同步管理 ---------- */
 QLabel#pageTip { color: #9aa4b0; }
