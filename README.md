@@ -26,6 +26,11 @@
 - 系统托盘常驻，截止日期到期提醒（notifier）
 - 自动定时备份：每小时检查，当日未备份则备份一次，仅保留最近 7 份
 
+### 软件更新
+- 启动后自动后台检查新版本（基于 GitHub Releases API），也可手动点侧栏「检查更新」
+- 发现新版后点击查看更新日志，确认后后台下载安装包，自动退出并以静默方式升级（用户数据在 `~/.ache-manager` 不受影响）
+- 支持「跳过此版本」，跳过的版本不再自动提示
+
 ### 主题
 - 亮色 / 暗色双主题一键切换，全部控件适配（QSS）
 
@@ -57,6 +62,8 @@ ache-manager/
 │   ├── backup.py           # 自动备份
 │   ├── notifier.py         # 托盘到期提醒
 │   ├── sync.py             # Git 多端同步（JSON 快照 + git 命令）
+│   ├── updater.py          # 软件更新（GitHub Releases 检查/下载/静默安装）
+│   ├── version.py          # 版本号单一来源
 │   ├── theme.py            # 亮/暗主题加载
 │   └── ui/                 # 界面层
 │       ├── main_window.py  # 主窗口：导航 + 多视图 stack
@@ -121,6 +128,19 @@ bash scripts/build_macos.sh
 
 产物：`dist/Ache Manager.app` 与 `dist/AcheManager-<版本>-macos.dmg`。
 
+### 发版流程（供应用内自动更新识别）
+
+应用通过 GitHub Releases 检查新版本：请求仓库的 `releases/latest`，用 `tag_name` 与本地版本比较，并下载匹配的附件（Windows 选 `*Setup*.exe`，macOS 选 `.dmg`）。发布新版本时按以下步骤：
+
+1. **递增版本号**（两处保持一致）：`app/version.py` 的 `APP_VERSION` 与 `installer/setup.iss` 的 `MyAppVersion`（macOS 另需 `scripts/build_macos.sh` 的 `VERSION`）
+2. **构建安装包**：
+   - Windows：`uv run pyinstaller ache-manager.spec` → `ISCC.exe installer\setup.iss`
+   - macOS：`bash scripts/build_macos.sh`
+3. **发布 GitHub Release**：tag 填 `v1.x.y`（与版本号一致），正文写更新日志（会展示在更新对话框中），附件上传 `installer/Output/AcheManager-Setup-1.x.y.exe`（macOS 附 dmg）
+
+> 首次使用前，需将 `app/version.py` 中的 `GITHUB_REPO` 占位符替换为真实仓库（`owner/repo`）。仓库需为 public 或 Release 资产可公开下载。
+> 静默升级会触发一次 UAC 提权弹窗（默认安装到 Program Files，系统行为无法避免）。
+
 ## 数据存储
 
 | 内容 | 位置 |
@@ -144,6 +164,7 @@ bash scripts/build_macos.sh
 
 ## 版本历史
 
+- **1.3.0**：新增软件自动更新（GitHub Releases 检查 + 静默下载升级）、每日进度时间轴展示工作项开始/结束时间
 - **1.2.0**：新增 Git 多端同步（同步管理页、JSON 快照合并导入）
 - **1.1.0**：界面全面重构与暗色主题适配、卡片式项目管理、活动时间轴、Inno Setup 安装程序
 - **1.0.0**：首个可用版本（看板 / 列表 / 仪表盘 / 备份 / 提醒）

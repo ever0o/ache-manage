@@ -3,11 +3,11 @@ schema_version: 1
 locale: zh-CN
 branch: master
 nodes_managed: true
-exported_at: "2026-08-18T10:26:37Z"
+exported_at: "2026-08-24T10:28:58Z"
 modules:
     "":
-        dir_name: ache-manager 桌面应用根工程
-        title: ache-manager 桌面应用根工程
+        dir_name: ache-manager 桌面应用根项目
+        title: ache-manager 桌面应用根项目
         scope:
             - 计划书.md
             - .gitignore

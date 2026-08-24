@@ -2,7 +2,7 @@
 ; Build: ISCC.exe installer\setup.iss
 
 #define MyAppName "Ache Manager"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "ache-manager"
 #define MyAppExeName "ache-manager.exe"
 
@@ -22,6 +22,9 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
+; 静默升级（/SILENT）时自动关闭正在运行的应用，重启由 [Run] 段负责
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "Languages\ChineseSimplified.isl"
@@ -38,3 +41,5 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+; 静默安装（应用内自动更新）完成后无条件重新启动应用
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: WizardSilent

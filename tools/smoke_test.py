@@ -176,6 +176,7 @@ assert heatmap._empty_color().lightness() < 128
 from app.ui.project_dialog import ProjectDialog  # noqa: E402
 from app.ui.workitem_dialog import WorkItemDialog  # noqa: E402
 from app.ui.bulk_item_dialog import BulkItemDialog  # noqa: E402
+from app.ui.update_dialog import UpdateDialog  # noqa: E402
 
 ProjectDialog(parent=win).deleteLater()
 ProjectDialog(p, parent=win).deleteLater()
@@ -185,6 +186,17 @@ bulk = BulkItemDialog(parent=win)
 bulk._titles_edit.setPlainText("批量一\n批量二\n\n批量三")
 assert bulk._titles() == ["批量一", "批量二", "批量三"]
 bulk.deleteLater()
+
+# 软件更新：侧栏「检查更新」按钮存在，更新对话框可构建
+assert win._update_btn is not None and win._update_btn.text() == "检查更新"
+upd = UpdateDialog(
+    {"version": "9.9.9", "changelog": "- 测试更新日志", "download_url": ""},
+    parent=win)
+assert "9.9.9" in upd.findChild(_QLabel).text()     # 标题展示新版本号
+upd._confirm_btn.click()                             # 开发环境：提示不支持在线更新
+app.processEvents()
+assert "开发环境" in upd._status.text()
+upd.deleteLater()
 app.processEvents()
 
 win._really_quit = True

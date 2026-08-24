@@ -13,9 +13,10 @@ from PySide6.QtWidgets import (
     QListWidget,
 )
 
-from .. import backup, notifier, repository, resource_path, services
+from .. import backup, database, notifier, repository, resource_path, services, updater
 from ..models import PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER
 from ..theme import apply_theme
+from ..version import APP_VERSION
 from .board_view import BoardView
 from .bulk_edit_dialog import BulkEditDialog
 from .bulk_item_dialog import BulkItemDialog
@@ -25,6 +26,7 @@ from .list_view import ListView
 from .project_dialog import ProjectDialog
 from .projects_view import ProjectsView
 from .sync_view import SyncView
+from .update_dialog import UpdateDialog
 from .user_dialog import UserDialog
 from .workitem_dialog import WorkItemDialog
 
@@ -49,6 +51,8 @@ class MainWindow(QMainWindow):
         self._keyword = ""
         self._notified: set[tuple[int, str]] = set()
         self._really_quit = False
+        self._latest_release: dict | None = None
+        self._check_worker: updater.UpdateCheckWorker | None = None
 
         self._build_central()
         self._build_tray()
@@ -64,6 +68,9 @@ class MainWindow(QMainWindow):
         self._backup_timer.timeout.connect(self._auto_backup_scheduled)
         self._backup_timer.start(3600 * 1000)
         QTimer.singleShot(3000, self._auto_backup_scheduled)
+
+        # 启动 3 秒后静默检查一次软件更新
+        QTimer.singleShot(3000, lambda: self._check_update(manual=False))
 
         self.refresh_projects_nav()
         self.navigate("dashboard")
@@ -183,6 +190,9 @@ class MainWindow(QMainWindow):
         self._theme_btn.clicked.connect(self._toggle_theme)
         side.addWidget(self._theme_btn)
         self._update_theme_button()
+        self._update_btn = QPushButton("检查更新")
+        self._update_btn.clicked.connect(self._on_update_clicked)
+        side.addWidget(self._update_btn)
 
         root.addWidget(sidebar)
 
@@ -586,6 +596,64 @@ class MainWindow(QMainWindow):
             backup.auto_backup()
         except OSError:
             pass
+
+    # ---------- 软件更新 ----------
+
+    def _on_update_clicked(self) -> None:
+        # 已有新版缓存：直接展示更新内容；否则先检查
+        if self._latest_release is not None:
+            self._show_update_dialog(self._latest_release)
+        else:
+            self._check_update(manual=True)
+
+    def _check_update(self, manual: bool) -> None:
+        if self._check_worker is not None and self._check_worker.isRunning():
+            return
+        if manual:
+            self._update_btn.setText("正在检查…")
+            self._update_btn.setEnabled(False)
+        self._check_worker = updater.UpdateCheckWorker(self)
+        self._check_worker.finished_check.connect(
+            lambda result: self._on_update_checked(result, manual)
+        )
+        self._check_worker.start()
+
+    def _on_update_checked(self, result: dict, manual: bool) -> None:
+        self._update_btn.setEnabled(True)
+        self._update_btn.setText("检查更新")
+        if "error" in result:
+            if manual:
+                QMessageBox.warning(self, "检查更新失败", result["error"])
+            return
+        repository.set_setting("last_update_check", date.today().isoformat())
+        if not result["has_update"]:
+            self._latest_release = None
+            if manual:
+                QMessageBox.information(
+                    self, "软件更新", f"当前 v{APP_VERSION} 已是最新版本")
+            return
+        self._latest_release = result
+        # 发现新版本：按钮切换为提示态（跳过版本不自动提示）
+        if repository.get_setting("skip_version") != result["version"]:
+            self._update_btn.setText(f"发现新版本 v{result['version']}")
+        # 手动检查直接弹出更新内容与确认；自动检查仅提示
+        if manual:
+            self._show_update_dialog(result)
+
+    def _show_update_dialog(self, info: dict) -> None:
+        dlg = UpdateDialog(info, parent=self)
+        dlg.install_requested.connect(self._install_update)
+        if dlg.exec() == UpdateDialog.SKIP_CODE:
+            repository.set_setting("skip_version", info["version"])
+            self._latest_release = None
+            self._update_btn.setText("检查更新")
+
+    def _install_update(self, installer_path: str) -> None:
+        """下载完成：静默启动安装程序并退出应用，安装完成后自动重启。"""
+        updater.launch_installer(installer_path)
+        self._really_quit = True
+        database.close()
+        QApplication.quit()
 
     # ---------- 提醒 ----------
 

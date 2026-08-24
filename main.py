@@ -11,6 +11,7 @@ from app import backup, database, repository, resource_path
 from app.theme import apply_theme
 from app.ui.main_window import MainWindow
 from app.ui.user_dialog import UserDialog
+from app.version import APP_VERSION
 
 ICON_PATH = resource_path("assets/icon.ico")
 
@@ -21,6 +22,7 @@ def main() -> int:
 
     qt_app = QApplication(sys.argv)
     qt_app.setApplicationName("ache-manager")
+    qt_app.setApplicationVersion(APP_VERSION)
     if ICON_PATH.exists():
         qt_app.setWindowIcon(QIcon(str(ICON_PATH)))
     apply_theme(qt_app, repository.get_setting("theme", "light"))
