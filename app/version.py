@@ -11,8 +11,8 @@ from pathlib import Path
 
 APP_VERSION = "1.3.0"
 
-# GitHub 仓库（owner/repo），发布 Release 前替换为真实仓库
-GITHUB_REPO = "<owner>/ache-manager"
+# GitHub 仓库（owner/repo），应用内更新检查与下载基于该仓库的 Releases
+GITHUB_REPO = "ever0o/ache-manage"
 
 
 def is_frozen() -> bool:
