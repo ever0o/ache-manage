@@ -1,6 +1,6 @@
 schema_version: 1
-module_path: app_core
-title: ache-manager 应用核心包
+module_path: app_core/core
+title: 应用核心与在线更新模块
 scope:
     - app/
 source_files: []
