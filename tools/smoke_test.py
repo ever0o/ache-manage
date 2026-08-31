@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-"""离屏冒烟测试：验证所有视图可构建、切换与刷新（不弹窗）。"""
+"""离屏冒烟测试：验证所有视图可构建、切换与刷新（不弹窗）。
+
+需要可达的 MySQL 测试库（连接参数读 TEST_MYSQL_* 环境变量，
+与 pytest 一致，默认 127.0.0.1:3306 的 ache_manager_test）。
+"""
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -12,7 +15,15 @@ from PySide6.QtWidgets import QApplication
 
 from app import database
 
-database.init(Path(tempfile.mkdtemp()) / "smoke.db")
+database.init({
+    "host": os.environ.get("TEST_MYSQL_HOST", "127.0.0.1"),
+    "port": int(os.environ.get("TEST_MYSQL_PORT", "3306")),
+    "user": os.environ.get("TEST_MYSQL_USER", "root"),
+    "password": os.environ.get("TEST_MYSQL_PASSWORD", ""),
+    "database": os.environ.get("TEST_MYSQL_DATABASE", "ache_manager_test"),
+})
+database.reset_for_test()
+database.current_user_id = lambda: None  # 冒烟测试不读真实本机配置
 
 from app import repository, services  # noqa: E402
 
@@ -41,7 +52,7 @@ services.change_status(task.id, "done")
 
 win.refresh_projects_nav(select_id=p.id)
 app.processEvents()
-assert win._stack.currentIndex() == 4              # 项目页
+assert win._stack.currentIndex() == 3              # 项目页
 assert win._content_stack.currentIndex() == 0      # 看板
 win._list_btn.click()       # 项目管理栏切换到列表
 app.processEvents()
@@ -55,7 +66,7 @@ win.navigate("dashboard")
 app.processEvents()
 win._list_btn.click()
 app.processEvents()
-assert win._current_nav == p.id and win._stack.currentIndex() == 4
+assert win._current_nav == p.id and win._stack.currentIndex() == 3
 assert win._content_stack.currentIndex() == 1
 
 # 项目管理页
@@ -79,26 +90,6 @@ last_card_row = (len(projects) - 1) // 2
 assert pv._grid.rowStretch(last_card_row) == 0      # 卡片行不被拉伸
 assert pv._grid.rowStretch(last_card_row + 1) == 1  # 末尾空行吸收高度
 
-# 同步管理页 + 快照导出/合并导入往返
-import tempfile
-from app import sync
-win._nav_list.setCurrentRow(3)
-app.processEvents()
-assert win._stack.currentIndex() == 3
-tmp_repo = tempfile.mkdtemp()
-cfg = dict(sync.DEFAULT_CONFIG)
-cfg["repo_dir"] = tmp_repo
-pb = services.create_project("同步往返项目")
-sync.export_snapshot(cfg)                     # 写出 JSON 快照（git 提交非必须）
-repository.delete_project(pb.id)              # 模拟本地删除
-assert repository.get_project(pb.id) is None
-err, stats = sync.import_snapshot(cfg)        # 合并导入应恢复该项目
-assert not err and "work_items" in stats
-assert repository.get_project(pb.id) is not None
-if sync.git_available():
-    assert sync.init_repo(cfg) == ""
-    assert sync.repo_initialized(cfg)
-
 # 导航 + 项目下拉切换
 win._nav_list.setCurrentRow(1)   # 每日进度
 app.processEvents()
@@ -106,7 +97,7 @@ assert win._stack.currentIndex() == 1
 win._project_combo.setCurrentIndex(-1)
 win._project_combo.setCurrentIndex(0)   # 通过下拉框进入项目
 app.processEvents()
-assert win._current_nav == p.id and win._stack.currentIndex() == 4
+assert win._current_nav == p.id and win._stack.currentIndex() == 3
 
 # 每日进度：范围/动作筛选
 win.navigate("daily")
@@ -143,6 +134,56 @@ assert all(
 )
 
 win.navigate("dashboard")   # 仪表盘（含热力图）
+app.processEvents()
+
+# 团队管理：非管理员只读，提权后可编辑；角色/成员对话框可构建。
+# 用临时替换模拟登录身份，不触碰真实本机配置。
+win.navigate("team")
+app.processEvents()
+assert win._stack.currentIndex() == 4
+assert win._team._table.rowCount() == 1
+_smoke_user = repository.list_users()[0]
+_orig_current_user = database.current_user_id
+database.current_user_id = lambda: _smoke_user.id
+try:
+    assert not win._team._add_btn.isEnabled()       # 无角色成员不可管理（按钮态随 refresh）
+    win._team.refresh()
+    assert not win._team._add_btn.isEnabled()
+    try:
+        services.create_member("不该成功")
+        raise AssertionError("非管理员不应能新增成员")
+    except services.BusinessError:
+        pass
+    _admin_role = repository.list_roles()[0]
+    repository.update_user(_smoke_user.id, _smoke_user.name, _smoke_user.title,
+                           _smoke_user.avatar_path, role_id=_admin_role.id)
+    win._team.refresh()
+    assert win._team._add_btn.isEnabled()           # 管理员可管理
+finally:
+    database.current_user_id = _orig_current_user
+from app.ui.role_dialog import RoleDialog  # noqa: E402
+from app.ui.user_dialog import UserDialog  # noqa: E402
+RoleDialog(parent=win).deleteLater()
+UserDialog(_smoke_user, with_role=True, parent=win).deleteLater()
+app.processEvents()
+
+# 登录与密码：登录/设密对话框可构建；重置密码入口在团队页存在
+database.current_user_id = lambda: _smoke_user.id
+try:
+    from app.ui.login_dialog import LoginDialog, PasswordDialog  # noqa: E402
+    _login_dlg = LoginDialog(parent=win)
+    assert _login_dlg._list.count() >= 1          # 成员列表非空走登录表单
+    _login_dlg.deleteLater()
+    PasswordDialog("修改密码", require_old=True, parent=win).deleteLater()
+    assert win._team._pwd_btn.isEnabled()          # 管理员可重置密码
+    # 可见性：未分配成员看不到演示项目，分配后可见；管理员不受限
+    _newbie = repository.create_user("新成员")
+    assert repository.visible_project_ids(_newbie.id) == []
+    repository.set_project_members(p.id, [_smoke_user.id, _newbie.id])
+    assert repository.visible_project_ids(_newbie.id) == [p.id]
+    assert repository.visible_project_ids(_smoke_user.id) is None
+finally:
+    database.current_user_id = _orig_current_user
 app.processEvents()
 
 # 热力图悬停总结：provider 返回当日各项目开始/完成（无动态返回空串）

@@ -2,7 +2,7 @@
 ; Build: ISCC.exe installer\setup.iss
 
 #define MyAppName "Ache Manager"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "2.1.0"
 #define MyAppPublisher "ache-manager"
 #define MyAppExeName "ache-manager.exe"
 

@@ -12,6 +12,7 @@ from ..models import (
     BOARD_COLUMNS, PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER,
     WorkItem,
 )
+from .. import repository
 
 
 class BulkEditDialog(QDialog):
@@ -50,6 +51,14 @@ class BulkEditDialog(QDialog):
         for p in PRIORITY_ORDER:
             self._priority_combo.addItem(PRIORITY_LABELS[p], p)
         form.addRow("优先级", self._priority_combo)
+
+        # 指派人：不修改 / 设置为某成员 / 清除
+        self._assignee_combo = QComboBox()
+        self._assignee_combo.addItem("不修改指派人", "")
+        self._assignee_combo.addItem("清除指派人", "clear")
+        for user in repository.list_users():
+            self._assignee_combo.addItem(f"指派给 {user.name}", user.id)
+        form.addRow("指派人", self._assignee_combo)
 
         # 截止日期：不修改 / 设置 / 清除
         deadline_row = QVBoxLayout()
@@ -111,6 +120,7 @@ class BulkEditDialog(QDialog):
             bool(self._type_combo.currentData())
             or bool(self._column_combo.currentData())
             or bool(self._priority_combo.currentData())
+            or self._assignee_combo.currentData() != ""
             or self._deadline_group.checkedId() in (1, 2)
         )
 
@@ -127,10 +137,19 @@ class BulkEditDialog(QDialog):
             deadline_mode, deadline = "clear", None
         else:
             deadline_mode, deadline = "keep", None
+        assignee_value = self._assignee_combo.currentData()
+        if assignee_value == "":
+            assignee_mode, assignee_id = "keep", None
+        elif assignee_value == "clear":
+            assignee_mode, assignee_id = "clear", None
+        else:
+            assignee_mode, assignee_id = "set", assignee_value
         return {
             "type": self._type_combo.currentData() or None,
             "column": self._column_combo.currentData() or None,
             "priority": self._priority_combo.currentData() or None,
             "deadline_mode": deadline_mode,
             "deadline": deadline,
+            "assignee_mode": assignee_mode,
+            "assignee_id": assignee_id,
         }

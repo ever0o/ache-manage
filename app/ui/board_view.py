@@ -80,6 +80,10 @@ class CardWidget(QFrame):
             if item.is_overdue:
                 deadline_label.setStyleSheet("color: #e53935; font-weight: bold;")
             meta.addWidget(deadline_label)
+        if item.assignee_name:
+            assignee_label = QLabel(f"@{item.assignee_name}")
+            assignee_label.setObjectName("cardMeta")
+            meta.addWidget(assignee_label)
         if item.attachment_count:
             clip = QLabel(f"附件 {item.attachment_count}")
             clip.setObjectName("cardMeta")

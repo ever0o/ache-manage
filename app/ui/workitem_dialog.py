@@ -48,6 +48,12 @@ class WorkItemDialog(QDialog):
             self._priority_combo.addItem(PRIORITY_LABELS[p], p)
         form.addRow("优先级", self._priority_combo)
 
+        self._assignee_combo = QComboBox()
+        self._assignee_combo.addItem("未指派", None)
+        for user in repository.list_users():
+            self._assignee_combo.addItem(user.name, user.id)
+        form.addRow("指派人", self._assignee_combo)
+
         deadline_row = QHBoxLayout()
         self._deadline_check = QCheckBox("设置截止日期")
         self._deadline_edit = QDateEdit()
@@ -104,11 +110,19 @@ class WorkItemDialog(QDialog):
             self._type_combo.setCurrentIndex(TYPE_ORDER.index(item.type))
             self._refresh_status_combo(item.status)
             self._priority_combo.setCurrentIndex(PRIORITY_ORDER.index(item.priority))
+            if item.assignee_id is not None:
+                index = self._assignee_combo.findData(item.assignee_id)
+                if index >= 0:
+                    self._assignee_combo.setCurrentIndex(index)
             if item.deadline:
                 self._deadline_check.setChecked(True)
                 self._deadline_edit.setDate(QDate.fromString(item.deadline, "yyyy-MM-dd"))
             self._desc_edit.setPlainText(item.description)
             self._refresh_attachments()
+            if item.creator_name:
+                creator_label = QLabel(f"创建人：{item.creator_name}")
+                creator_label.setStyleSheet("color: #7a8794;")
+                layout.insertWidget(layout.indexOf(buttons), creator_label)
         else:
             self._type_combo.setCurrentIndex(TYPE_ORDER.index(default_type))
             self._refresh_status_combo(None)
@@ -192,6 +206,7 @@ class WorkItemDialog(QDialog):
             "title": self._title_edit.text().strip(),
             "status": self._status_combo.currentData(),
             "priority": self._priority_combo.currentData(),
+            "assignee_id": self._assignee_combo.currentData(),
             "deadline": deadline,
             "description": self._desc_edit.toPlainText(),
         }

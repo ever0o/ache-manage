@@ -6,7 +6,7 @@ from datetime import date
 
 import pytest
 
-from app import repository, services
+from app import database, repository, services
 from app.services import BusinessError
 
 
@@ -257,11 +257,12 @@ def test_list_work_items_filters(db):
 # ---------- 用户与设置 ----------
 
 def test_user_and_settings(db):
-    assert repository.get_user() is None
+    assert repository.list_users() == []
     user = repository.create_user("张三", "工程师")
-    assert repository.get_user().name == "张三"
+    assert repository.get_user(user.id).name == "张三"
+    assert len(repository.list_users()) == 1
     repository.update_user(user.id, "李四", "产品", "")
-    assert repository.get_user().name == "李四"
+    assert repository.get_user(user.id).name == "李四"
 
     assert repository.get_setting("theme", "light") == "light"
     repository.set_setting("theme", "dark")
@@ -382,3 +383,144 @@ def test_bulk_update_type_and_column_combined(db):
     assert (modified, errors) == (1, [])
     after = repository.get_work_item(bug.id)
     assert after.type == "task" and after.status == "done"
+
+
+# ---------- 团队角色与管理员权限 ----------
+
+def _login(monkeypatch, user_id):
+    """模拟本机登录成员（不触碰真实配置文件）。"""
+    monkeypatch.setattr(database, "current_user_id", lambda: user_id)
+
+
+def test_roles_and_admin_permissions(db, monkeypatch):
+    # 初始只有内置管理员角色；迁移后既有成员默认升为管理员，新库无成员
+    roles = repository.list_roles()
+    assert len(roles) == 1 and roles[0].is_admin
+    admin_role = roles[0]
+
+    # 普通成员（无角色）不能管理团队
+    member = repository.create_user("张三")
+    _login(monkeypatch, member.id)
+    with pytest.raises(BusinessError):
+        services.create_member("李四")
+    with pytest.raises(BusinessError):
+        services.create_role("测试")
+    with pytest.raises(BusinessError):
+        services.delete_member(member.id)
+
+    # 指定为管理员后可管理：自定义角色 + 新增成员（重名角色拒绝）
+    repository.update_user(member.id, "张三", "", "", role_id=admin_role.id)
+    assert repository.is_admin(member.id)
+    role = services.create_role("测试")
+    with pytest.raises(BusinessError):
+        services.create_role("测试")
+    user2 = services.create_member("李四", "测试工程师", role_id=role.id)
+    assert user2.role_name == "测试"
+
+    # 内置管理员角色不可删除 / 重命名；有成员的角色不可删除；不能删除自己
+    with pytest.raises(BusinessError):
+        services.delete_role(admin_role.id)
+    with pytest.raises(BusinessError):
+        services.rename_role(admin_role.id, "总管")
+    with pytest.raises(BusinessError):
+        services.delete_role(role.id)
+    with pytest.raises(BusinessError):
+        services.delete_member(member.id)
+
+    # 不能取消最后一名管理员的管理员角色；新增第二名管理员后可以
+    with pytest.raises(BusinessError):
+        services.update_member(member.id, "张三", "", "", role_id=role.id)
+    services.update_member(user2.id, "李四", "", "", role_id=admin_role.id)
+    services.update_member(member.id, "张三", "", "", role_id=role.id)
+    assert not repository.is_admin(member.id)
+
+    # 删除自己：仍是登录态拒绝；切换登录后可删除其他非最后管理员成员
+    with pytest.raises(BusinessError):
+        services.delete_member(member.id)
+    _login(monkeypatch, user2.id)
+    services.update_member(member.id, "张三", "", "", role_id=None)
+    services.delete_member(member.id)
+    assert repository.get_user(member.id) is None
+
+    # 角色重命名与删除（无成员时）
+    services.rename_role(role.id, "测试工程师")
+    assert repository.get_role(role.id).name == "测试工程师"
+    services.delete_role(role.id)
+    assert len(repository.list_roles()) == 1
+
+
+# ---------- 登录与密码 ----------
+
+def test_login_and_password_flow(db, monkeypatch):
+    admin_role = next(r for r in repository.list_roles() if r.is_admin)
+    admin = repository.create_user("管理员", role_id=admin_role.id)
+    member = repository.create_user("成员")
+    _login(monkeypatch, admin.id)
+
+    # 未设置密码时登录抛 PasswordNotSet；首次设密码后生效，重复设置拒绝
+    with pytest.raises(services.PasswordNotSet):
+        services.login(member.id, "any")
+    services.set_first_password(member.id, "secret1")
+    with pytest.raises(BusinessError):
+        services.set_first_password(member.id, "secret2")
+    # 密码错误 / 正确登录；弱密码拒绝
+    with pytest.raises(BusinessError):
+        services.login(member.id, "wrong")
+    assert services.login(member.id, "secret1").id == member.id
+    with pytest.raises(BusinessError):
+        services.set_first_password(admin.id, "123")
+    # 改密：旧密码错误拒绝，正确后可用新密码登录
+    with pytest.raises(BusinessError):
+        services.change_password(member.id, "wrong", "newpass1")
+    services.change_password(member.id, "secret1", "newpass1")
+    assert services.login(member.id, "newpass1").id == member.id
+    # 管理员可重置他人密码；非管理员不行
+    services.reset_password(member.id, "reset123")
+    assert services.login(member.id, "reset123").id == member.id
+    _login(monkeypatch, member.id)
+    with pytest.raises(BusinessError):
+        services.reset_password(admin.id, "hacked1")
+
+
+# ---------- 项目可见性（按分配授权） ----------
+
+def test_project_visibility_by_assignment(db, monkeypatch):
+    admin_role = next(r for r in repository.list_roles() if r.is_admin)
+    admin = repository.create_user("管理员", role_id=admin_role.id)
+    member = repository.create_user("成员")
+    _login(monkeypatch, admin.id)
+
+    p1 = services.create_project("项目一")
+    p2 = services.create_project("项目二")
+    _make_item(p1, title="P1任务")
+    _make_item(p2, title="P2任务")
+
+    # 管理员不受限；未分配成员看不到任何项目（各查询口径一致返回空）
+    assert repository.visible_project_ids(admin.id) is None
+    assert repository.visible_project_ids(member.id) == []
+    assert repository.list_projects([]) == []
+    assert repository.list_work_items(project_ids=[]) == []
+    assert repository.dashboard_stats(member.id, [])["project_count"] == 0
+
+    # 分配后可见且仅见被分配项目（项目列表与工作项同步过滤）
+    services.update_project_members(p1.id, [admin.id, member.id])
+    visible = repository.visible_project_ids(member.id)
+    assert visible == [p1.id]
+    assert [x.id for x in repository.list_projects(visible)] == [p1.id]
+    titles = [i.title for i in repository.list_work_items(project_ids=visible)]
+    assert titles == ["P1任务"]
+    assert repository.dashboard_stats(member.id, visible)["project_count"] == 1
+
+    # 非管理员不能改成员名单；自己新建的项目自动可见
+    _login(monkeypatch, member.id)
+    with pytest.raises(BusinessError):
+        services.update_project_members(p2.id, [member.id])
+    p3 = services.create_project("项目三")
+    assert p3.id in repository.visible_project_ids(member.id)
+
+    # 删除成员同时移除其项目分配；删除项目同时清理分配表
+    _login(monkeypatch, admin.id)
+    services.delete_member(member.id)
+    assert repository.list_project_members(p1.id) == [admin.id]
+    services.delete_project(p1.id)
+    assert repository.list_project_members(p1.id) == []

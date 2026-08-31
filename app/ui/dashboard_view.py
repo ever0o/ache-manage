@@ -7,7 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QFrame, QGroupBox, QHBoxLayout, QLabel, QPushButton,
+    QCheckBox, QFrame, QGroupBox, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -16,7 +16,7 @@ from ..models import (
 )
 from .heatmap_widget import HeatmapWidget
 
-LIST_COLUMNS = ["所属项目", "类型", "标题", "状态", "优先级", "截止日期"]
+LIST_COLUMNS = ["所属项目", "类型", "标题", "负责人", "状态", "优先级", "截止日期"]
 
 
 def format_day_summary(rows: list) -> str:
@@ -57,6 +57,7 @@ class DashboardView(QWidget):
     edit_profile_requested = Signal()
     edit_item_requested = Signal(int)
     jump_project_requested = Signal(int)
+    mine_filter_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -94,7 +95,9 @@ class DashboardView(QWidget):
         # 统计概览
         self._stat_labels: dict[str, QLabel] = {}
         for key, title in (("project_count", "项目总数"), ("doing_count", "进行中"),
-                           ("week_completed", "本周完成"), ("overdue_count", "已超期")):
+                           ("week_completed", "本周完成"), ("overdue_count", "已超期"),
+                           ("my_doing_count", "我的进行中"),
+                           ("my_overdue_count", "我的超期")):
             box = QVBoxLayout()
             value = QLabel("0")
             value.setObjectName("statValue")
@@ -118,6 +121,10 @@ class DashboardView(QWidget):
         items_toolbar = QHBoxLayout()
         self._items_count_label = QLabel("")
         items_toolbar.addWidget(self._items_count_label)
+        items_toolbar.addSpacing(12)
+        self._mine_check = QCheckBox("只看我的")
+        self._mine_check.toggled.connect(lambda *_: self.mine_filter_changed.emit())
+        items_toolbar.addWidget(self._mine_check)
         items_toolbar.addStretch(1)
         jump_btn = QPushButton("打开选中项目")
         jump_btn.clicked.connect(self._jump_selected)
@@ -165,6 +172,7 @@ class DashboardView(QWidget):
                 item.project_name,
                 TYPE_LABELS.get(item.type, item.type),
                 item.title,
+                item.assignee_name or "—",
                 STATUS_LABELS.get(item.status, item.status),
                 PRIORITY_LABELS.get(item.priority, item.priority),
                 item.deadline or "—",
@@ -173,20 +181,24 @@ class DashboardView(QWidget):
                 cell = QTableWidgetItem(text)
                 if col == 0:
                     cell.setForeground(QColor("#1e88e5"))
-                if col == 5 and item.is_overdue:
+                if col == 6 and item.is_overdue:
                     cell.setForeground(QColor("#e53935"))
                 self._table.setItem(row, col, cell)
         self._table.setColumnWidth(0, 130)
         self._table.setColumnWidth(1, 60)
-        self._table.setColumnWidth(2, 300)
+        self._table.setColumnWidth(2, 260)
         self._table.setColumnWidth(3, 80)
-        self._table.setColumnWidth(4, 70)
+        self._table.setColumnWidth(4, 80)
+        self._table.setColumnWidth(5, 70)
 
         self._heatmap.set_counts(heatmap_counts or {}, months=12)
 
     def set_summary_provider(self, provider) -> None:
         """转发给热力图：悬停时在 tooltip 展示当日各项目开始/完成总结。"""
         self._heatmap.set_summary_provider(provider)
+
+    def mine_only(self) -> bool:
+        return self._mine_check.isChecked()
 
     # ---------- 交互 ----------
 

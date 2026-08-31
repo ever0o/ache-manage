@@ -23,9 +23,10 @@ from .bulk_item_dialog import BulkItemDialog
 from .daily_view import DailyView
 from .dashboard_view import DashboardView, format_day_summary
 from .list_view import ListView
+from .login_dialog import PasswordDialog
 from .project_dialog import ProjectDialog
 from .projects_view import ProjectsView
-from .sync_view import SyncView
+from .team_view import TeamView
 from .update_dialog import UpdateDialog
 from .user_dialog import UserDialog
 from .workitem_dialog import WorkItemDialog
@@ -48,11 +49,15 @@ class MainWindow(QMainWindow):
         self._projects: list = []
         self._type_filters = set(TYPE_ORDER)
         self._priority_filter = ""
+        self._assignee_filter = ""  # ""=全部 "mine"=我的 "unassigned"=未指派 int=指定成员
         self._keyword = ""
         self._notified: set[tuple[int, str]] = set()
         self._really_quit = False
         self._latest_release: dict | None = None
         self._check_worker: updater.UpdateCheckWorker | None = None
+
+        # 可见项目白名单：None=管理员不受限；登录期间不变，成员变动后重算
+        self._visible = repository.visible_project_ids(database.current_user_id())
 
         self._build_central()
         self._build_tray()
@@ -73,6 +78,9 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(3000, lambda: self._check_update(manual=False))
 
         self.refresh_projects_nav()
+        self._load_assignee_options()
+        self._daily.set_members(repository.list_users())
+        self._update_status_bar()
         self.navigate("dashboard")
 
     # ================= 界面构建 =================
@@ -134,6 +142,11 @@ class MainWindow(QMainWindow):
             self._priority_combo.addItem(PRIORITY_LABELS[p], p)
         self._priority_combo.currentIndexChanged.connect(self._on_filter_changed)
         row2.addWidget(self._priority_combo)
+        row2.addSpacing(8)
+        row2.addWidget(QLabel("负责人"))
+        self._assignee_combo = QComboBox()
+        self._assignee_combo.currentIndexChanged.connect(self._on_filter_changed)
+        row2.addWidget(self._assignee_combo)
         self._search_edit = QLineEdit()
         self._search_edit.setPlaceholderText("搜索标题 / 详情")
         self._search_edit.setFixedWidth(180)
@@ -171,7 +184,7 @@ class MainWindow(QMainWindow):
         self._nav_list.addItem("仪表盘")
         self._nav_list.addItem("每日进度")
         self._nav_list.addItem("项目管理")
-        self._nav_list.addItem("同步管理")
+        self._nav_list.addItem("团队管理")
         # 高度刚好容纳全部导航项：QListWidget 默认垂直方向 Expanding，
         # 窗口被压矮时会被布局压缩，从而出现纵向滚动条；固定高度后永不出现
         self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -190,6 +203,9 @@ class MainWindow(QMainWindow):
         self._theme_btn.clicked.connect(self._toggle_theme)
         side.addWidget(self._theme_btn)
         self._update_theme_button()
+        self._pwd_btn = QPushButton("修改密码")
+        self._pwd_btn.clicked.connect(self._change_password)
+        side.addWidget(self._pwd_btn)
         self._update_btn = QPushButton("检查更新")
         self._update_btn.clicked.connect(self._on_update_clicked)
         side.addWidget(self._update_btn)
@@ -201,7 +217,7 @@ class MainWindow(QMainWindow):
         self._dashboard = DashboardView()
         self._daily = DailyView()
         self._projects_view = ProjectsView()
-        self._sync_view = SyncView()
+        self._team = TeamView()
 
         # 项目页：顶部项目管理栏 + 下方看板/列表
         project_page = QWidget()
@@ -219,8 +235,8 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self._dashboard)      # 0
         self._stack.addWidget(self._daily)          # 1
         self._stack.addWidget(self._projects_view)  # 2
-        self._stack.addWidget(self._sync_view)      # 3
-        self._stack.addWidget(project_page)         # 4
+        self._stack.addWidget(project_page)         # 3
+        self._stack.addWidget(self._team)           # 4 团队管理
         root.addWidget(self._stack, 1)
         self.setCentralWidget(central)
 
@@ -228,9 +244,11 @@ class MainWindow(QMainWindow):
         self._dashboard.edit_profile_requested.connect(self._edit_profile)
         self._dashboard.edit_item_requested.connect(self._edit_item)
         self._dashboard.jump_project_requested.connect(self.jump_to_project)
+        self._dashboard.mine_filter_changed.connect(self._refresh_dashboard)
         # 热力图悬停提示：当日各项目开始/完成总结（无动态的项目不展示）
         self._dashboard.set_summary_provider(
-            lambda day: format_day_summary(repository.day_summary(day))
+            lambda day: format_day_summary(
+                repository.day_summary(day, self._visible))
         )
         self._daily.filter_changed.connect(self._on_daily_filter_changed)
         self._board.item_moved.connect(self._on_item_moved)
@@ -243,7 +261,6 @@ class MainWindow(QMainWindow):
         self._projects_view.create_requested.connect(self._new_project)
         self._projects_view.edit_requested.connect(self._edit_project)
         self._projects_view.delete_requested.connect(self._delete_project)
-        self._sync_view.data_changed.connect(self.refresh_current)
 
     def _build_tray(self) -> None:
         self._tray = None
@@ -276,10 +293,10 @@ class MainWindow(QMainWindow):
             self._stack.setCurrentIndex(1)
         elif nav == "projects":
             self._stack.setCurrentIndex(2)
-        elif nav == "sync":
-            self._stack.setCurrentIndex(3)
-        else:
+        elif nav == "team":
             self._stack.setCurrentIndex(4)
+        else:
+            self._stack.setCurrentIndex(3)
             self._content_stack.setCurrentIndex(
                 0 if self._project_view == "board" else 1
             )
@@ -295,30 +312,53 @@ class MainWindow(QMainWindow):
             self._refresh_daily()
         elif nav == "projects":
             self._refresh_projects()
-        elif nav == "sync":
-            self._sync_view.refresh_status()
+        elif nav == "team":
+            self._refresh_team()
         else:
             items = repository.list_work_items(
                 project_id=nav,
                 types=sorted(self._type_filters) or None,
                 priority=self._priority_filter or None,
                 keyword=self._keyword or None,
+                assignee=self._assignee_param(),
             )
             self._board.set_items(items)
             self._list.set_items(items)
 
+    def _assignee_param(self):
+        """负责人过滤下拉框值 → repository 查询参数。"""
+        value = self._assignee_filter
+        if value in ("", None):
+            return None
+        if value == "mine":
+            return database.current_user_id()
+        return value  # "unassigned" 或成员 id
+
     def _refresh_dashboard(self) -> None:
-        items = repository.list_work_items(only_open=True, order="deadline")
+        assignee = None
+        if self._dashboard.mine_only():
+            assignee = database.current_user_id()
+        items = repository.list_work_items(
+            only_open=True, order="deadline", assignee=assignee,
+            project_ids=self._visible)
         since = (date.today() - timedelta(days=12 * 31)).isoformat()
-        heatmap_counts = repository.daily_completed_counts(since)
+        heatmap_counts = repository.daily_completed_counts(since, self._visible)
         self._dashboard.set_data(
-            repository.get_user(), repository.dashboard_stats(),
+            repository.get_current_user(),
+            repository.dashboard_stats(database.current_user_id(), self._visible),
             items, heatmap_counts,
         )
 
     def _refresh_projects(self) -> None:
-        projects = repository.list_projects()
-        self._projects_view.set_data(projects, repository.project_status_counts())
+        projects = repository.list_projects(self._visible)
+        self._projects_view.set_data(
+            projects, repository.project_status_counts(self._visible))
+
+    def _refresh_team(self) -> None:
+        self._team.refresh()
+        # 成员名单变化后同步负责人过滤与每日进度成员筛选
+        self._load_assignee_options()
+        self._daily.set_members(repository.list_users())
 
     def _refresh_daily(self) -> None:
         end = date.today()
@@ -326,12 +366,14 @@ class MainWindow(QMainWindow):
         entries = repository.activity_entries_between(
             start.isoformat(), end.isoformat(),
             self._daily.action_filter() or None,
+            actor_id=self._daily.member_filter() or None,
+            project_ids=self._visible,
         )
         self._daily.set_data(entries)
 
     def refresh_projects_nav(self, select_id: int | None = None) -> None:
-        """重建项目选择下拉框。"""
-        self._projects = repository.list_projects()
+        """重建项目选择下拉框（仅含当前成员可见的项目）。"""
+        self._projects = repository.list_projects(self._visible)
         self._project_combo.blockSignals(True)
         self._project_combo.clear()
         for p in self._projects:
@@ -363,7 +405,7 @@ class MainWindow(QMainWindow):
             self._nav_list.setCurrentRow(1)
         elif self._current_nav == "projects":
             self._nav_list.setCurrentRow(2)
-        elif self._current_nav == "sync":
+        elif self._current_nav == "team":
             self._nav_list.setCurrentRow(3)
         else:
             self._nav_list.setCurrentRow(-1)
@@ -382,7 +424,7 @@ class MainWindow(QMainWindow):
         elif row == 2:
             self.navigate("projects")
         elif row == 3:
-            self.navigate("sync")
+            self.navigate("team")
 
     def _on_project_combo_changed(self, index: int) -> None:
         if index < 0:
@@ -412,9 +454,24 @@ class MainWindow(QMainWindow):
             t for t, check in self._type_checks.items() if check.isChecked()
         }
         self._priority_filter = self._priority_combo.currentData()
+        self._assignee_filter = self._assignee_combo.currentData()
         self._keyword = self._search_edit.text().strip()
         if isinstance(self._current_nav, int):
             self.refresh_current()
+
+    def _load_assignee_options(self) -> None:
+        """重建负责人过滤下拉框（保留当前选择）。"""
+        selected = self._assignee_filter
+        self._assignee_combo.blockSignals(True)
+        self._assignee_combo.clear()
+        self._assignee_combo.addItem("全部", "")
+        self._assignee_combo.addItem("我的", "mine")
+        self._assignee_combo.addItem("未指派", "unassigned")
+        for user in repository.list_users():
+            self._assignee_combo.addItem(user.name, user.id)
+        index = self._assignee_combo.findData(selected)
+        self._assignee_combo.setCurrentIndex(max(index, 0))
+        self._assignee_combo.blockSignals(False)
 
     def _on_grouping_changed(self, _index: int) -> None:
         self._board.set_grouping(self._grouping_combo.currentData())
@@ -426,6 +483,13 @@ class MainWindow(QMainWindow):
         if dlg.exec() == ProjectDialog.Accepted:
             data = dlg.get_data()
             project = services.create_project(data["name"], data["description"])
+            member_ids = dlg.member_ids()
+            if member_ids is not None:
+                try:
+                    services.update_project_members(project.id, member_ids)
+                except services.BusinessError as exc:
+                    QMessageBox.warning(self, "提示", str(exc))
+            self._refresh_visibility()
             self.refresh_projects_nav()
             self.navigate("projects")
             self._projects_view.select_project(project.id)
@@ -446,6 +510,13 @@ class MainWindow(QMainWindow):
         if dlg.exec() == ProjectDialog.Accepted:
             data = dlg.get_data()
             services.update_project(project.id, data["name"], data["description"])
+            member_ids = dlg.member_ids()
+            if member_ids is not None:
+                try:
+                    services.update_project_members(project.id, member_ids)
+                except services.BusinessError as exc:
+                    QMessageBox.warning(self, "提示", str(exc))
+            self._refresh_visibility()
             self.refresh_projects_nav()
             self.refresh_current()
 
@@ -462,6 +533,7 @@ class MainWindow(QMainWindow):
         )
         if answer == QMessageBox.Yes:
             services.delete_project(project.id)
+            self._refresh_visibility()
             self.refresh_projects_nav()
             self.navigate("projects")
 
@@ -481,7 +553,7 @@ class MainWindow(QMainWindow):
             services.create_work_item(
                 project_id, data["type"], data["title"], data["description"],
                 status=data["status"], priority=data["priority"],
-                deadline=data["deadline"],
+                deadline=data["deadline"], assignee_id=data["assignee_id"],
             )
             self.refresh_current()
 
@@ -497,7 +569,7 @@ class MainWindow(QMainWindow):
                 services.create_work_item(
                     project_id, data["type"], title,
                     status=data["status"], priority=data["priority"],
-                    deadline=data["deadline"],
+                    deadline=data["deadline"], assignee_id=data["assignee_id"],
                 )
             self.refresh_current()
 
@@ -512,6 +584,7 @@ class MainWindow(QMainWindow):
                 services.update_work_item(
                     item_id, data["title"], data["description"],
                     data["priority"], data["deadline"], data["status"],
+                    assignee_id=data["assignee_id"],
                 )
             except services.BusinessError as exc:
                 QMessageBox.warning(self, "提示", str(exc))
@@ -534,6 +607,8 @@ class MainWindow(QMainWindow):
                 deadline_mode=data["deadline_mode"],
                 deadline=data["deadline"],
                 type_=data["type"],
+                assignee_mode=data["assignee_mode"],
+                assignee_id=data["assignee_id"],
             )
         except services.BusinessError as exc:
             QMessageBox.warning(self, "提示", str(exc))
@@ -565,13 +640,44 @@ class MainWindow(QMainWindow):
     # ---------- 用户 ----------
 
     def _edit_profile(self) -> None:
-        user = repository.get_user()
+        user = repository.get_current_user()
+        if user is None:
+            return
         dlg = UserDialog(user, first_run=False, parent=self)
         if dlg.exec() == UserDialog.Accepted:
             data = dlg.get_data()
             repository.update_user(user.id, data["name"], data["title"],
                                    data["avatar_path"])
+            self._load_assignee_options()
+            self._daily.set_members(repository.list_users())
+            self._update_status_bar()
             self.refresh_current()
+
+    # ---------- 可见性与状态栏 ----------
+
+    def _refresh_visibility(self) -> None:
+        """重算可见项目白名单（项目成员变动后调用）。"""
+        self._visible = repository.visible_project_ids(database.current_user_id())
+
+    def _change_password(self) -> None:
+        dlg = PasswordDialog("修改密码", require_old=True, parent=self)
+        if dlg.exec() != PasswordDialog.Accepted:
+            return
+        try:
+            services.change_password(
+                database.current_user_id(), dlg.old_password(), dlg.new_password())
+        except services.BusinessError as exc:
+            QMessageBox.warning(self, "提示", str(exc))
+            return
+        QMessageBox.information(self, "修改密码", "密码修改成功")
+
+    def _update_status_bar(self) -> None:
+        cfg = database.config()
+        text = f"数据库：{cfg['host']}:{cfg['port']}/{cfg['database']}"
+        user = repository.get_current_user()
+        if user:
+            text += f"　　当前成员：{user.name}"
+        self.statusBar().showMessage(text)
 
     # ---------- 主题 ----------
 
@@ -660,7 +766,7 @@ class MainWindow(QMainWindow):
     def _check_due_items(self) -> None:
         if self._tray is None:
             return
-        due_today, overdue = notifier.find_due_items()
+        due_today, overdue = notifier.find_due_items(project_ids=self._visible)
         today = date.today().isoformat()
         messages = []
         for item in due_today:

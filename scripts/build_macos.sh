@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="1.3.0"
+VERSION="2.1.0"
 APP_NAME="Ache Manager"
 ICNS="app/assets/icon.icns"
 

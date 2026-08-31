@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 from ..models import (
     DEFAULT_STATUS, PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER,
 )
+from .. import repository
 
 
 class BulkItemDialog(QDialog):
@@ -33,6 +34,12 @@ class BulkItemDialog(QDialog):
             self._priority_combo.addItem(PRIORITY_LABELS[p], p)
         self._priority_combo.setCurrentIndex(PRIORITY_ORDER.index("medium"))
         form.addRow("优先级", self._priority_combo)
+
+        self._assignee_combo = QComboBox()
+        self._assignee_combo.addItem("未指派", None)
+        for user in repository.list_users():
+            self._assignee_combo.addItem(user.name, user.id)
+        form.addRow("指派人", self._assignee_combo)
 
         deadline_row = QHBoxLayout()
         self._deadline_check = QCheckBox("设置截止日期")
@@ -88,6 +95,7 @@ class BulkItemDialog(QDialog):
             "type": type_,
             "status": DEFAULT_STATUS[type_],
             "priority": self._priority_combo.currentData(),
+            "assignee_id": self._assignee_combo.currentData(),
             "deadline": deadline,
             "titles": self._titles(),
         }

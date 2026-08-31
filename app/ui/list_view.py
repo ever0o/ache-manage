@@ -14,7 +14,7 @@ from ..models import (
     PRIORITY_LABELS, STATUS_LABELS, TYPE_LABELS, WorkItem,
 )
 
-COLUMNS = ["类型", "标题", "状态", "优先级", "截止日期", "更新时间"]
+COLUMNS = ["类型", "标题", "状态", "优先级", "负责人", "截止日期", "更新时间"]
 ROLE_ITEM_ID = Qt.UserRole
 
 
@@ -73,11 +73,12 @@ class ListView(QWidget):
                 QStandardItem(item.title),
                 QStandardItem(STATUS_LABELS.get(item.status, item.status)),
                 QStandardItem(PRIORITY_LABELS.get(item.priority, item.priority)),
+                QStandardItem(item.assignee_name or "—"),
                 QStandardItem(item.deadline or "—"),
                 QStandardItem(item.updated_at.replace("T", " ")),
             ]
             if item.is_overdue:
-                row[4].setForeground(red)
+                row[5].setForeground(red)
             for cell in row:
                 cell.setEditable(False)
             self._model.appendRow(row)
@@ -86,7 +87,8 @@ class ListView(QWidget):
         self._table.setColumnWidth(1, 300)
         self._table.setColumnWidth(2, 80)
         self._table.setColumnWidth(3, 70)
-        self._table.setColumnWidth(4, 100)
+        self._table.setColumnWidth(4, 80)
+        self._table.setColumnWidth(5, 100)
         self._refresh_selection()
 
     def selected_item_ids(self) -> list[int]:

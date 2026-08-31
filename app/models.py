@@ -67,17 +67,35 @@ def column_status_map(column_key: str) -> dict:
 # ---------- 数据类 ----------
 
 @dataclass
+class Role:
+    """团队角色：内置「管理员」（is_admin=True）不可删除，其余可自定义。"""
+    id: int
+    name: str
+    is_admin: bool
+    created_at: str
+
+    @classmethod
+    def from_row(cls, row) -> "Role":
+        return cls(row["id"], row["name"], bool(row["is_admin"]), row["created_at"])
+
+
+@dataclass
 class User:
     id: int
     name: str
     title: str
     avatar_path: str
     created_at: str
+    role_id: Optional[int] = None
+    role_name: str = ""
 
     @classmethod
     def from_row(cls, row) -> "User":
+        keys = row.keys()
         return cls(row["id"], row["name"], row["title"] or "",
-                   row["avatar_path"] or "", row["created_at"])
+                   row["avatar_path"] or "", row["created_at"],
+                   role_id=row["role_id"] if "role_id" in keys else None,
+                   role_name=row["role_name"] if "role_name" in keys and row["role_name"] else "")
 
 
 @dataclass
@@ -110,6 +128,10 @@ class WorkItem:
     started_at: Optional[str] = None
     project_name: str = ""
     attachment_count: int = 0
+    creator_id: Optional[int] = None
+    assignee_id: Optional[int] = None
+    creator_name: str = ""
+    assignee_name: str = ""
 
     @classmethod
     def from_row(cls, row) -> "WorkItem":
@@ -129,6 +151,10 @@ class WorkItem:
             started_at=row["started_at"] if "started_at" in keys else None,
             project_name=row["project_name"] if "project_name" in keys else "",
             attachment_count=row["attachment_count"] if "attachment_count" in keys else 0,
+            creator_id=row["creator_id"] if "creator_id" in keys else None,
+            assignee_id=row["assignee_id"] if "assignee_id" in keys else None,
+            creator_name=row["creator_name"] if "creator_name" in keys and row["creator_name"] else "",
+            assignee_name=row["assignee_name"] if "assignee_name" in keys and row["assignee_name"] else "",
         )
 
     @property

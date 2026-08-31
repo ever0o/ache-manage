@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""用户初始化向导 / 用户信息编辑对话框。"""
+"""用户信息编辑对话框（成员登录/选人已改由 login_dialog 承担）。"""
 from __future__ import annotations
 
 import shutil
@@ -8,11 +8,12 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QVBoxLayout,
 )
 
-from .. import database
+from .. import database, repository
 from ..models import User
 
 AVATAR_DIR = database.APP_DIR / "avatars"
@@ -21,16 +22,18 @@ AVATAR_DIR = database.APP_DIR / "avatars"
 class UserDialog(QDialog):
     """首次启动的初始化向导，也用于后续编辑资料。"""
 
-    def __init__(self, user: User | None = None, first_run: bool = False, parent=None):
+    def __init__(self, user: User | None = None, first_run: bool = False,
+                 with_role: bool = False, parent=None):
         super().__init__(parent)
         self._user = user
+        self._with_role = with_role
         self._avatar_path = user.avatar_path if user else ""
         self.setWindowTitle("欢迎使用 ache-manager" if first_run else "编辑资料")
         self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
         if first_run:
-            tip = QLabel("首次使用，请先初始化你的个人信息（仅保存在本机）。")
+            tip = QLabel("首次使用，请先初始化你的个人信息（姓名与职位存入共享数据库，头像仅存本机）。")
             tip.setWordWrap(True)
             layout.addWidget(tip)
 
@@ -55,6 +58,18 @@ class UserDialog(QDialog):
         self._title_edit.setPlaceholderText("可选，如：产品经理 / 开发工程师")
         form.addRow("姓名 / 昵称", self._name_edit)
         form.addRow("职位 / 角色", self._title_edit)
+        # 团队管理场景：管理员可为成员设置角色；编辑自己资料时不展示
+        self._role_combo: QComboBox | None = None
+        if with_role:
+            self._role_combo = QComboBox()
+            self._role_combo.addItem("（未设置）", None)
+            for role in repository.list_roles():
+                self._role_combo.addItem(role.name, role.id)
+            if user and user.role_id is not None:
+                index = self._role_combo.findData(user.role_id)
+                if index >= 0:
+                    self._role_combo.setCurrentIndex(index)
+            form.addRow("团队角色", self._role_combo)
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(
@@ -106,8 +121,11 @@ class UserDialog(QDialog):
     # ---------- 对外 ----------
 
     def get_data(self) -> dict:
-        return {
+        data = {
             "name": self._name_edit.text().strip(),
             "title": self._title_edit.text().strip(),
             "avatar_path": self._avatar_path,
         }
+        if self._role_combo is not None:
+            data["role_id"] = self._role_combo.currentData()
+        return data

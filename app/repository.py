@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
-"""数据访问层：所有 SQL 集中在此。"""
+"""数据访问层：所有 SQL 集中于此（MySQL 方言，? 占位符由 database 层自动转换）。"""
 from __future__ import annotations
 
-import sqlite3
 from datetime import datetime
 from typing import Optional
 
 from . import database
 from .models import (
     Attachment, COMPLETED_STATUSES, DOING_STATUSES, Mood, PRIORITY_ORDER,
-    Project, User, WorkItem,
+    Project, Role, User, WorkItem,
 )
 
 PRIORITY_RANK = {p: i for i, p in enumerate(PRIORITY_ORDER)}
+
+_KEEP = object()  # 哨兵：未传入可选参数时不改动对应字段
 
 
 def _now() -> str:
@@ -23,40 +24,164 @@ def _today() -> str:
     return datetime.now().strftime("%Y-%m-%d")
 
 
-# ---------- 用户 ----------
+# ---------- 角色（团队角色，管理员内置） ----------
 
-def get_user() -> Optional[User]:
+def list_roles() -> list[Role]:
+    rows = database.get_conn().execute(
+        "SELECT * FROM roles ORDER BY is_admin DESC, id"
+    ).fetchall()
+    return [Role.from_row(r) for r in rows]
+
+
+def get_role(role_id: int) -> Optional[Role]:
     row = database.get_conn().execute(
-        "SELECT * FROM users ORDER BY id LIMIT 1"
+        "SELECT * FROM roles WHERE id=?", (role_id,)
+    ).fetchone()
+    return Role.from_row(row) if row else None
+
+
+def create_role(name: str) -> Role:
+    conn = database.get_conn()
+    cur = conn.execute(
+        "INSERT INTO roles(name, is_admin, created_at) VALUES (?,0,?)",
+        (name, _now()),
+    )
+    conn.commit()
+    return get_role(cur.lastrowid)
+
+
+def rename_role(role_id: int, name: str) -> None:
+    conn = database.get_conn()
+    conn.execute("UPDATE roles SET name=? WHERE id=?", (name, role_id))
+    conn.commit()
+
+
+def delete_role(role_id: int) -> None:
+    """删除角色；成员外键 ON DELETE SET NULL，删除后成员角色置空。"""
+    conn = database.get_conn()
+    conn.execute("DELETE FROM roles WHERE id=?", (role_id,))
+    conn.commit()
+
+
+def count_role_users(role_id: int) -> int:
+    row = database.get_conn().execute(
+        "SELECT COUNT(*) c FROM users WHERE role_id=?", (role_id,)
+    ).fetchone()
+    return row["c"] if row else 0
+
+
+def count_admins() -> int:
+    row = database.get_conn().execute(
+        "SELECT COUNT(*) c FROM users u JOIN roles r ON r.id = u.role_id "
+        "WHERE r.is_admin = 1"
+    ).fetchone()
+    return row["c"] if row else 0
+
+
+# ---------- 用户（团队成员，多记录） ----------
+
+_USER_SELECT = """
+    SELECT u.*, r.name AS role_name
+    FROM users u
+    LEFT JOIN roles r ON r.id = u.role_id
+"""
+
+
+def list_users() -> list[User]:
+    rows = database.get_conn().execute(
+        _USER_SELECT + " ORDER BY u.id"
+    ).fetchall()
+    return [User.from_row(r) for r in rows]
+
+
+def get_user(user_id: int) -> Optional[User]:
+    row = database.get_conn().execute(
+        _USER_SELECT + " WHERE u.id=?", (user_id,)
     ).fetchone()
     return User.from_row(row) if row else None
 
 
-def create_user(name: str, title: str = "", avatar_path: str = "") -> User:
+def get_current_user() -> Optional[User]:
+    """本机使用者（团队成员），id 存于本机配置。"""
+    user_id = database.current_user_id()
+    return get_user(user_id) if user_id else None
+
+
+def is_admin(user_id: Optional[int]) -> bool:
+    """指定成员是否拥有管理员角色。"""
+    if not user_id:
+        return False
+    row = database.get_conn().execute(
+        "SELECT 1 FROM users u JOIN roles r ON r.id = u.role_id "
+        "WHERE u.id=? AND r.is_admin = 1 LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    return row is not None
+
+
+def create_user(name: str, title: str = "", avatar_path: str = "",
+                role_id: Optional[int] = None) -> User:
     conn = database.get_conn()
     cur = conn.execute(
-        "INSERT INTO users(name, title, avatar_path, created_at) VALUES (?,?,?,?)",
-        (name, title, avatar_path, _now()),
+        "INSERT INTO users(name, title, avatar_path, role_id, created_at) "
+        "VALUES (?,?,?,?,?)",
+        (name, title, avatar_path, role_id, _now()),
     )
     conn.commit()
-    return get_user() if cur.lastrowid else None
+    return get_user(cur.lastrowid) if cur.lastrowid else None
 
 
-def update_user(user_id: int, name: str, title: str, avatar_path: str) -> None:
+def update_user(user_id: int, name: str, title: str, avatar_path: str,
+                role_id=_KEEP) -> None:
+    conn = database.get_conn()
+    if role_id is _KEEP:
+        conn.execute(
+            "UPDATE users SET name=?, title=?, avatar_path=? WHERE id=?",
+            (name, title, avatar_path, user_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE users SET name=?, title=?, avatar_path=?, role_id=? WHERE id=?",
+            (name, title, avatar_path, role_id, user_id),
+        )
+    conn.commit()
+
+
+def delete_user(user_id: int) -> None:
+    """删除成员；创建人/指派人/操作人外键置空，仅删除档案本身。"""
+    conn = database.get_conn()
+    conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+    conn.execute("DELETE FROM project_members WHERE user_id=?", (user_id,))
+    conn.commit()
+
+
+def set_password(user_id: int, password_hash: Optional[str]) -> None:
     conn = database.get_conn()
     conn.execute(
-        "UPDATE users SET name=?, title=?, avatar_path=? WHERE id=?",
-        (name, title, avatar_path, user_id),
+        "UPDATE users SET password_hash=? WHERE id=?", (password_hash, user_id)
     )
     conn.commit()
+
+
+def get_password_hash(user_id: int) -> Optional[str]:
+    row = database.get_conn().execute(
+        "SELECT password_hash FROM users WHERE id=?", (user_id,)
+    ).fetchone()
+    return row["password_hash"] if row else None
 
 
 # ---------- 项目 ----------
 
-def list_projects() -> list[Project]:
-    rows = database.get_conn().execute(
-        "SELECT * FROM projects ORDER BY id"
-    ).fetchall()
+def list_projects(project_ids: Optional[list[int]] = None) -> list[Project]:
+    """project_ids=None 不过滤；传空列表返回空（无可见项目）。"""
+    sql = "SELECT * FROM projects"
+    params: tuple = ()
+    if project_ids is not None:
+        if not project_ids:
+            return []
+        sql += f" WHERE id IN ({','.join('?' * len(project_ids))})"
+        params = tuple(project_ids)
+    rows = database.get_conn().execute(sql + " ORDER BY id", params).fetchall()
     return [Project.from_row(r) for r in rows]
 
 
@@ -99,6 +224,48 @@ def delete_project(project_id: int) -> None:
     conn = database.get_conn()
     conn.execute("DELETE FROM projects WHERE id=?", (project_id,))
     conn.execute("DELETE FROM activity_log WHERE project_id=?", (project_id,))
+    conn.execute("DELETE FROM project_members WHERE project_id=?", (project_id,))
+    conn.commit()
+
+
+# ---------- 项目成员分配（可见性授权） ----------
+
+def visible_project_ids(user_id: Optional[int]) -> Optional[list[int]]:
+    """返回成员可见的项目 id 列表；None 表示不受限（管理员/未登录态不过滤）。"""
+    if not user_id or is_admin(user_id):
+        return None
+    rows = database.get_conn().execute(
+        "SELECT project_id FROM project_members WHERE user_id=?", (user_id,)
+    ).fetchall()
+    return [r["project_id"] for r in rows]
+
+
+def list_project_members(project_id: int) -> list[int]:
+    rows = database.get_conn().execute(
+        "SELECT user_id FROM project_members WHERE project_id=? ORDER BY user_id",
+        (project_id,),
+    ).fetchall()
+    return [r["user_id"] for r in rows]
+
+
+def set_project_members(project_id: int, user_ids: list[int]) -> None:
+    """全量替换项目成员名单。"""
+    conn = database.get_conn()
+    conn.execute("DELETE FROM project_members WHERE project_id=?", (project_id,))
+    for uid in dict.fromkeys(user_ids):
+        conn.execute(
+            "INSERT INTO project_members(project_id, user_id) VALUES (?,?)",
+            (project_id, uid),
+        )
+    conn.commit()
+
+
+def assign_project_member(project_id: int, user_id: int) -> None:
+    conn = database.get_conn()
+    conn.execute(
+        "INSERT IGNORE INTO project_members(project_id, user_id) VALUES (?,?)",
+        (project_id, user_id),
+    )
     conn.commit()
 
 
@@ -106,18 +273,29 @@ def delete_project(project_id: int) -> None:
 
 _ITEM_SELECT = """
     SELECT w.*, p.name AS project_name,
-           (SELECT COUNT(*) FROM attachments a WHERE a.work_item_id = w.id) AS attachment_count
+           (SELECT COUNT(*) FROM attachments a WHERE a.work_item_id = w.id) AS attachment_count,
+           cu.name AS creator_name, au.name AS assignee_name
     FROM work_items w
     JOIN projects p ON p.id = w.project_id
+    LEFT JOIN users cu ON cu.id = w.creator_id
+    LEFT JOIN users au ON au.id = w.assignee_id
 """
 
 
 def _build_filter(project_id=None, types=None, priority=None, keyword=None,
-                  only_open=False):
+                  only_open=False, assignee=None, project_ids=None):
+    """assignee: None=不过滤；'unassigned'=未指派；int=指定成员。
+    project_ids: 可见项目白名单，空列表=无可见项目。"""
     where, params = [], []
     if project_id is not None:
         where.append("w.project_id = ?")
         params.append(project_id)
+    if project_ids is not None:
+        if not project_ids:
+            where.append("1 = 0")
+        else:
+            where.append(f"w.project_id IN ({','.join('?' * len(project_ids))})")
+            params.extend(project_ids)
     if types:
         marks = ",".join("?" * len(types))
         where.append(f"w.type IN ({marks})")
@@ -132,14 +310,21 @@ def _build_filter(project_id=None, types=None, priority=None, keyword=None,
         marks = ",".join("?" * len(COMPLETED_STATUSES))
         where.append(f"w.status NOT IN ({marks})")
         params.extend(sorted(COMPLETED_STATUSES))
+    if assignee == "unassigned":
+        where.append("w.assignee_id IS NULL")
+    elif assignee is not None:
+        where.append("w.assignee_id = ?")
+        params.append(assignee)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     return clause, params
 
 
 def list_work_items(project_id=None, types=None, priority=None, keyword=None,
-                    only_open=False, order="updated") -> list[WorkItem]:
+                    only_open=False, order="updated", assignee=None,
+                    project_ids=None) -> list[WorkItem]:
     """查询工作项。order: updated=按更新时间倒序；deadline=按截止日期与优先级排序（仪表盘用）。"""
-    clause, params = _build_filter(project_id, types, priority, keyword, only_open)
+    clause, params = _build_filter(project_id, types, priority, keyword,
+                                   only_open, assignee, project_ids)
     if order == "deadline":
         rank_case = "CASE w.priority " + " ".join(
             f"WHEN '{p}' THEN {i}" for p, i in PRIORITY_RANK.items()
@@ -161,7 +346,9 @@ def get_work_item(item_id: int) -> Optional[WorkItem]:
 
 def create_work_item(project_id: int, type_: str, title: str, description: str = "",
                      status: str = "todo", priority: str = "medium",
-                     deadline: Optional[str] = None) -> WorkItem:
+                     deadline: Optional[str] = None,
+                     creator_id: Optional[int] = None,
+                     assignee_id: Optional[int] = None) -> WorkItem:
     conn = database.get_conn()
     now = _now()
     finished = now if status in COMPLETED_STATUSES else None
@@ -169,10 +356,11 @@ def create_work_item(project_id: int, type_: str, title: str, description: str =
     cur = conn.execute(
         """INSERT INTO work_items
            (project_id, type, title, description, status, priority, deadline,
+            creator_id, assignee_id,
             created_at, updated_at, finished_at, started_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (project_id, type_, title, description, status, priority, deadline,
-         now, now, finished, started),
+         creator_id, assignee_id, now, now, finished, started),
     )
     conn.commit()
     return get_work_item(cur.lastrowid)
@@ -212,25 +400,33 @@ def delete_work_item(item_id: int) -> None:
 # ---------- 操作日志 ----------
 
 def log_activity(project_id: int, work_item_id: int, action: str,
-                 occurred_on: Optional[str] = None) -> None:
+                 occurred_on: Optional[str] = None,
+                 actor_id: Optional[int] = None) -> None:
     conn = database.get_conn()
     conn.execute(
-        """INSERT INTO activity_log(project_id, work_item_id, action, occurred_on, created_at)
-           VALUES (?,?,?,?,?)""",
-        (project_id, work_item_id, action, occurred_on or _today(), _now()),
+        """INSERT INTO activity_log(project_id, work_item_id, action, actor_id, occurred_on, created_at)
+           VALUES (?,?,?,?,?,?)""",
+        (project_id, work_item_id, action, actor_id, occurred_on or _today(), _now()),
     )
     conn.commit()
 
 
-def activity_items_on(day: str, action: str) -> list[WorkItem]:
+def activity_items_on(day: str, action: str,
+                      project_ids: Optional[list[int]] = None) -> list[WorkItem]:
     """某日某动作对应的工作项列表（关联当前数据，已删除的自动忽略）。"""
     sql = (
         _ITEM_SELECT +
         " JOIN activity_log al ON al.work_item_id = w.id"
         " WHERE al.occurred_on=? AND al.action=?"
-        " ORDER BY al.created_at DESC"
     )
-    rows = database.get_conn().execute(sql, (day, action)).fetchall()
+    params: list = [day, action]
+    if project_ids is not None:
+        if not project_ids:
+            return []
+        sql += f" AND al.project_id IN ({','.join('?' * len(project_ids))})"
+        params.extend(project_ids)
+    sql += " ORDER BY al.created_at DESC"
+    rows = database.get_conn().execute(sql, params).fetchall()
     return [WorkItem.from_row(r) for r in rows]
 
 
@@ -248,58 +444,87 @@ def activity_entries_on(day: str) -> list:
 
 
 def activity_entries_between(start_day: str, end_day: str,
-                             action: Optional[str] = None) -> list:
-    """日期范围内全部活动记录（按天倒序、天内时间倒序）。"""
+                             action: Optional[str] = None,
+                             actor_id: Optional[int] = None,
+                             project_ids: Optional[list[int]] = None) -> list:
+    """日期范围内全部活动记录（按天倒序、天内时间倒序），含操作人姓名。"""
     sql = """
         SELECT al.occurred_on, al.action, al.created_at, al.work_item_id,
                w.title, w.type,
-               p.name AS project_name, w.started_at, w.finished_at
+               p.name AS project_name, w.started_at, w.finished_at,
+               u.name AS actor_name
         FROM activity_log al
         JOIN work_items w ON w.id = al.work_item_id
         JOIN projects p ON p.id = w.project_id
+        LEFT JOIN users u ON u.id = al.actor_id
         WHERE al.occurred_on >= ? AND al.occurred_on <= ?
     """
     params: list = [start_day, end_day]
+    if project_ids is not None:
+        if not project_ids:
+            return []
+        sql += f" AND al.project_id IN ({','.join('?' * len(project_ids))})"
+        params.extend(project_ids)
     if action:
         sql += " AND al.action = ?"
         params.append(action)
+    if actor_id is not None:
+        sql += " AND al.actor_id = ?"
+        params.append(actor_id)
     sql += " ORDER BY al.occurred_on DESC, al.created_at DESC"
     return database.get_conn().execute(sql, params).fetchall()
 
 
-def project_status_counts() -> dict:
+def project_status_counts(project_ids: Optional[list[int]] = None) -> dict:
     """各项目按状态的工作项计数：{project_id: {status: count}}。"""
-    rows = database.get_conn().execute(
-        "SELECT project_id, status, COUNT(*) c FROM work_items"
-        " GROUP BY project_id, status"
-    ).fetchall()
+    sql = ("SELECT project_id, status, COUNT(*) c FROM work_items"
+           " GROUP BY project_id, status")
+    params: tuple = ()
+    if project_ids is not None:
+        if not project_ids:
+            return {}
+        sql = (f"SELECT project_id, status, COUNT(*) c FROM work_items"
+               f" WHERE project_id IN ({','.join('?' * len(project_ids))})"
+               f" GROUP BY project_id, status")
+        params = tuple(project_ids)
+    rows = database.get_conn().execute(sql, params).fetchall()
     out: dict = {}
     for r in rows:
         out.setdefault(r["project_id"], {})[r["status"]] = r["c"]
     return out
 
 
-def daily_completed_counts(since_day: str) -> dict[str, int]:
+def daily_completed_counts(since_day: str,
+                           project_ids: Optional[list[int]] = None) -> dict[str, int]:
     """since_day 起每天完成数量（统一完成口径）。"""
-    rows = database.get_conn().execute(
-        "SELECT occurred_on, COUNT(DISTINCT work_item_id) AS cnt"
-        " FROM activity_log WHERE action='completed' AND occurred_on>=?"
-        " GROUP BY occurred_on",
-        (since_day,),
-    ).fetchall()
+    sql = ("SELECT occurred_on, COUNT(DISTINCT work_item_id) AS cnt"
+           " FROM activity_log WHERE action='completed' AND occurred_on>=?")
+    params: list = [since_day]
+    if project_ids is not None:
+        if not project_ids:
+            return {}
+        sql += f" AND project_id IN ({','.join('?' * len(project_ids))})"
+        params.extend(project_ids)
+    sql += " GROUP BY occurred_on"
+    rows = database.get_conn().execute(sql, params).fetchall()
     return {r["occurred_on"]: r["cnt"] for r in rows}
 
 
-def count_completed_between(start_day: str, end_day: str) -> int:
-    row = database.get_conn().execute(
-        "SELECT COUNT(DISTINCT work_item_id) AS cnt FROM activity_log"
-        " WHERE action='completed' AND occurred_on>=? AND occurred_on<=?",
-        (start_day, end_day),
-    ).fetchone()
+def count_completed_between(start_day: str, end_day: str,
+                            project_ids: Optional[list[int]] = None) -> int:
+    sql = ("SELECT COUNT(DISTINCT work_item_id) AS cnt FROM activity_log"
+           " WHERE action='completed' AND occurred_on>=? AND occurred_on<=?")
+    params: list = [start_day, end_day]
+    if project_ids is not None:
+        if not project_ids:
+            return 0
+        sql += f" AND project_id IN ({','.join('?' * len(project_ids))})"
+        params.extend(project_ids)
+    row = database.get_conn().execute(sql, params).fetchone()
     return row["cnt"] if row else 0
 
 
-def day_summary(day: str) -> list:
+def day_summary(day: str, project_ids: Optional[list[int]] = None) -> list:
     """某日各项目开始/完成数量（仅含有动态的项目，已删除项自动忽略）。"""
     sql = """
         SELECT p.name AS project_name,
@@ -308,38 +533,73 @@ def day_summary(day: str) -> list:
         FROM activity_log al
         JOIN projects p ON p.id = al.project_id
         WHERE al.occurred_on = ? AND al.action IN ('started', 'completed')
-        GROUP BY al.project_id
-        ORDER BY started + completed DESC, p.name
     """
-    return database.get_conn().execute(sql, (day,)).fetchall()
+    params: list = [day]
+    if project_ids is not None:
+        if not project_ids:
+            return []
+        sql += f" AND al.project_id IN ({','.join('?' * len(project_ids))})"
+        params.extend(project_ids)
+    sql += " GROUP BY al.project_id, p.name ORDER BY started + completed DESC, p.name"
+    return list(database.get_conn().execute(sql, params).fetchall())
 
 
 # ---------- 统计（仪表盘） ----------
 
-def dashboard_stats() -> dict:
+def dashboard_stats(current_user_id: Optional[int] = None,
+                    project_ids: Optional[list[int]] = None) -> dict:
+    """project_ids: 可见项目白名单，统计口径仅限可见项目。"""
     conn = database.get_conn()
-    project_count = conn.execute("SELECT COUNT(*) c FROM projects").fetchone()["c"]
+    if project_ids is not None and not project_ids:
+        return {"project_count": 0, "doing_count": 0, "week_completed": 0,
+                "overdue_count": 0, "my_doing_count": 0, "my_overdue_count": 0}
+    pid_clause, pid_params = "", ()
+    if project_ids is not None:
+        pid_clause = f" AND project_id IN ({','.join('?' * len(project_ids))})"
+        pid_params = tuple(project_ids)
+    # projects 表主键列是 id，过滤子句单独拼；其余表均为 project_id 外键列
+    proj_clause = ""
+    if project_ids is not None:
+        proj_clause = f" AND id IN ({','.join('?' * len(project_ids))})"
+    project_count = conn.execute(
+        f"SELECT COUNT(*) c FROM projects WHERE 1=1{proj_clause}", pid_params
+    ).fetchone()["c"]
     doing_marks = ",".join("?" * 2)
     doing_count = conn.execute(
-        f"SELECT COUNT(*) c FROM work_items WHERE status IN ({doing_marks})",
-        ("doing", "fixing"),
+        f"SELECT COUNT(*) c FROM work_items WHERE status IN ({doing_marks}){pid_clause}",
+        ("doing", "fixing", *pid_params),
     ).fetchone()["c"]
     from datetime import date, timedelta
     today = date.today()
     week_start = (today - timedelta(days=today.weekday())).isoformat()
-    week_completed = count_completed_between(week_start, today.isoformat())
+    week_completed = count_completed_between(week_start, today.isoformat(), project_ids)
     completed_marks = ",".join("?" * len(COMPLETED_STATUSES))
     overdue_count = conn.execute(
         f"""SELECT COUNT(*) c FROM work_items
             WHERE deadline IS NOT NULL AND deadline < ?
-              AND status NOT IN ({completed_marks})""",
-        (_today(), *sorted(COMPLETED_STATUSES)),
+              AND status NOT IN ({completed_marks}){pid_clause}""",
+        (_today(), *sorted(COMPLETED_STATUSES), *pid_params),
     ).fetchone()["c"]
+    my_doing_count = my_overdue_count = 0
+    if current_user_id is not None:
+        my_doing_count = conn.execute(
+            f"""SELECT COUNT(*) c FROM work_items
+                WHERE assignee_id=? AND status IN ({doing_marks}){pid_clause}""",
+            (current_user_id, "doing", "fixing", *pid_params),
+        ).fetchone()["c"]
+        my_overdue_count = conn.execute(
+            f"""SELECT COUNT(*) c FROM work_items
+                WHERE assignee_id=? AND deadline IS NOT NULL AND deadline < ?
+                  AND status NOT IN ({completed_marks}){pid_clause}""",
+            (current_user_id, _today(), *sorted(COMPLETED_STATUSES), *pid_params),
+        ).fetchone()["c"]
     return {
         "project_count": project_count,
         "doing_count": doing_count,
         "week_completed": week_completed,
         "overdue_count": overdue_count,
+        "my_doing_count": my_doing_count,
+        "my_overdue_count": my_overdue_count,
     }
 
 
@@ -413,7 +673,7 @@ def delete_mood(mood_id: int) -> None:
 
 def get_setting(key: str, default: str = "") -> str:
     row = database.get_conn().execute(
-        "SELECT value FROM settings WHERE key=?", (key,)
+        "SELECT `value` FROM settings WHERE `key`=?", (key,)
     ).fetchone()
     return row["value"] if row else default
 
@@ -421,61 +681,8 @@ def get_setting(key: str, default: str = "") -> str:
 def set_setting(key: str, value: str) -> None:
     conn = database.get_conn()
     conn.execute(
-        "INSERT INTO settings(key, value) VALUES (?,?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        "INSERT INTO settings(`key`, `value`) VALUES (?,?) "
+        "ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)",
         (key, value),
     )
     conn.commit()
-
-
-# ---------- 全量导出 / 合并导入（Git 多端同步） ----------
-
-SYNC_TABLES = ("users", "projects", "work_items", "activity_log",
-               "attachments", "moods")
-
-
-def export_table(table: str) -> list[dict]:
-    """导出单表全量数据为字典列表（供 JSON 快照）。"""
-    if table not in SYNC_TABLES:
-        raise ValueError(f"不支持的同步表: {table}")
-    rows = database.get_conn().execute(
-        f"SELECT * FROM {table} ORDER BY id").fetchall()
-    return [dict(r) for r in rows]
-
-
-def import_table_merged(table: str, rows: list[dict]) -> tuple[int, int]:
-    """单表合并导入：按 id 取并集；projects/work_items 以 updated_at 新者胜。
-
-    返回 (新增条数, 更新条数)。外键引用缺失的脏数据会被跳过。
-    """
-    if table not in SYNC_TABLES or not rows:
-        return 0, 0
-    conn = database.get_conn()
-    inserted = updated = 0
-    for row in rows:
-        row_id = row.get("id")
-        if row_id is None:
-            continue
-        existing = conn.execute(
-            f"SELECT * FROM {table} WHERE id=?", (row_id,)).fetchone()
-        if existing is None:
-            cols = list(row.keys())
-            try:
-                conn.execute(
-                    f"INSERT INTO {table} ({','.join(cols)}) "
-                    f"VALUES ({','.join('?' * len(cols))})",
-                    [row[c] for c in cols],
-                )
-                inserted += 1
-            except sqlite3.Error:
-                continue
-        elif table in ("projects", "work_items"):
-            if (row.get("updated_at") or "") > (existing["updated_at"] or ""):
-                sets = ", ".join(f"{c}=?" for c in row if c != "id")
-                conn.execute(
-                    f"UPDATE {table} SET {sets} WHERE id=?",
-                    [row[c] for c in row if c != "id"] + [row_id],
-                )
-                updated += 1
-    conn.commit()
-    return inserted, updated

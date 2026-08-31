@@ -188,6 +188,11 @@ class _DayNode(QFrame):
                 tag.setObjectName("actionTag")
                 tag.setProperty("action", action)
                 entry_row.addWidget(tag)
+            actor_name = e.get("actor_name")
+            if actor_name:
+                actor_label = QLabel(actor_name)
+                actor_label.setObjectName("timelineMeta")
+                entry_row.addWidget(actor_label)
             type_label = TYPE_LABELS.get(e["type"], e["type"])
             text = QLabel(f"[{e['project_name']}]（{type_label}）{e['title']}")
             text.setWordWrap(True)
@@ -233,6 +238,14 @@ class DailyView(QWidget):
             lambda _i: self.filter_changed.emit()
         )
         filter_row.addWidget(self._action_combo)
+        filter_row.addSpacing(12)
+        filter_row.addWidget(QLabel("成员"))
+        self._member_combo = QComboBox()
+        self._member_combo.addItem("全部成员", "")
+        self._member_combo.currentIndexChanged.connect(
+            lambda _i: self.filter_changed.emit()
+        )
+        filter_row.addWidget(self._member_combo)
         filter_row.addStretch(1)
         self._summary_label = QLabel("")
         filter_row.addWidget(self._summary_label)
@@ -279,6 +292,21 @@ class DailyView(QWidget):
 
     def action_filter(self) -> str:
         return self._action_combo.currentData()
+
+    def member_filter(self):
+        """当前选中的成员 id；'' 表示全部。"""
+        return self._member_combo.currentData()
+
+    def set_members(self, members: list) -> None:
+        selected = self._member_combo.currentData()
+        self._member_combo.blockSignals(True)
+        self._member_combo.clear()
+        self._member_combo.addItem("全部成员", "")
+        for user in members:
+            self._member_combo.addItem(user.name, user.id)
+        index = self._member_combo.findData(selected)
+        self._member_combo.setCurrentIndex(max(index, 0))
+        self._member_combo.blockSignals(False)
 
     # ---------- 数据 ----------
 
