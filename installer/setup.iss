@@ -2,7 +2,7 @@
 ; Build: ISCC.exe installer\setup.iss
 
 #define MyAppName "Ache Manager"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "ache-manager"
 #define MyAppExeName "ache-manager.exe"
 
@@ -34,6 +34,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\dist\ache-manager\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; 数据库连接配置：由已提交的模板生成（config.ini 含明文密码不入库），
+; 仅首次安装写入，升级安装保留用户已改的配置不被覆盖
+Source: "..\config.example.ini"; DestDir: "{app}"; DestName: "config.ini"; Flags: onlyifdoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

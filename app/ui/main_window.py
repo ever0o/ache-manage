@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QListWidget,
 )
 
-from .. import backup, database, notifier, repository, resource_path, services, updater
+from .. import auth, backup, database, notifier, repository, resource_path, services, updater
 from ..models import PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER
 from ..theme import apply_theme
 from ..version import APP_VERSION
@@ -56,8 +56,11 @@ class MainWindow(QMainWindow):
         self._latest_release: dict | None = None
         self._check_worker: updater.UpdateCheckWorker | None = None
 
-        # 可见项目白名单：None=管理员不受限；登录期间不变，成员变动后重算
-        self._visible = repository.visible_project_ids(database.current_user_id())
+        # 鉴权上下文与可见项目白名单（None=不受限）。补 G3：不再只在构造时算一次，
+        # 页面切换、从托盘唤回、定时提醒前均重算，使其他会话的授权改动能被感知。
+        self._auth: auth.AuthContext | None = None
+        self._visible: list[int] | None = None
+        self._refresh_visibility()
 
         self._build_central()
         self._build_tray()
@@ -286,6 +289,11 @@ class MainWindow(QMainWindow):
     # ================= 导航与刷新 =================
 
     def navigate(self, nav: str | int) -> None:
+        # 补 G3：进入任何页面前重算鉴权上下文
+        self._refresh_visibility()
+        if isinstance(nav, int) and self._visible is not None and nav not in self._visible:
+            # 已失去该项目的访问权（授权被改），退回项目管理页而非展示越权数据
+            nav = "projects"
         self._current_nav = nav
         if nav == "dashboard":
             self._stack.setCurrentIndex(0)
@@ -656,8 +664,14 @@ class MainWindow(QMainWindow):
     # ---------- 可见性与状态栏 ----------
 
     def _refresh_visibility(self) -> None:
-        """重算可见项目白名单（项目成员变动后调用）。"""
-        self._visible = repository.visible_project_ids(database.current_user_id())
+        """重算鉴权上下文与可见项目白名单（补 G3）。
+
+        2.0.0 仅在项目成员变动后由调用方显式触发；授权也可能由管理员在其他会话
+        中改动，故现在同样在页面切换、从托盘唤回、定时提醒前重算。走 auth 而非直接
+        调 repository，是为 2.0.2 叠加团队维度时只改 auth 一处。
+        """
+        self._auth = auth.context()
+        self._visible = auth.visible_project_ids(self._auth)
 
     def _change_password(self) -> None:
         dlg = PasswordDialog("修改密码", require_old=True, parent=self)
@@ -766,6 +780,8 @@ class MainWindow(QMainWindow):
     def _check_due_items(self) -> None:
         if self._tray is None:
             return
+        # 补 G3：按最新白名单推送，避免提醒已失去访问权的项目
+        self._refresh_visibility()
         due_today, overdue = notifier.find_due_items(project_ids=self._visible)
         today = date.today().isoformat()
         messages = []
@@ -788,6 +804,8 @@ class MainWindow(QMainWindow):
     # ---------- 窗口行为 ----------
 
     def _show_window(self) -> None:
+        # 补 G3：从托盘唤回时经 navigate 重算可见性并刷新当前页（已越权的项目会自动退回）
+        self.navigate(self._current_nav)
         self.showNormal()
         self.activateWindow()
 

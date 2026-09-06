@@ -101,6 +101,35 @@ def get_user(user_id: int) -> Optional[User]:
     return User.from_row(row) if row else None
 
 
+def find_user_by_username(username: str) -> Optional[User]:
+    """按登录用户名查成员；用户名全库唯一，故至多一条。"""
+    row = database.get_conn().execute(
+        _USER_SELECT + " WHERE u.username=?", ((username or "").strip(),)
+    ).fetchone()
+    return User.from_row(row) if row else None
+
+
+def username_exists(username: str, exclude_id: Optional[int] = None) -> bool:
+    """用户名是否已被占用（编辑成员时排除自身）。"""
+    conn = database.get_conn()
+    if exclude_id is None:
+        row = conn.execute(
+            "SELECT 1 FROM users WHERE username=? LIMIT 1", (username,)
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM users WHERE username=? AND id<>? LIMIT 1",
+            (username, exclude_id),
+        ).fetchone()
+    return row is not None
+
+
+def count_users() -> int:
+    """成员总数；为 0 时说明是全新团队库，可执行首次引导。"""
+    row = database.get_conn().execute("SELECT COUNT(*) c FROM users").fetchone()
+    return row["c"] if row else 0
+
+
 def get_current_user() -> Optional[User]:
     """本机使用者（团队成员），id 存于本机配置。"""
     user_id = database.current_user_id()
@@ -120,30 +149,39 @@ def is_admin(user_id: Optional[int]) -> bool:
 
 
 def create_user(name: str, title: str = "", avatar_path: str = "",
-                role_id: Optional[int] = None) -> User:
+                role_id: Optional[int] = None,
+                username: Optional[str] = None,
+                must_change_password: bool = False) -> User:
+    """创建成员；username 缺省时用姓名。重名由服务层校验，绕过校验时
+    会触发数据库唯一约束错误。"""
     conn = database.get_conn()
     cur = conn.execute(
-        "INSERT INTO users(name, title, avatar_path, role_id, created_at) "
-        "VALUES (?,?,?,?,?)",
-        (name, title, avatar_path, role_id, _now()),
+        "INSERT INTO users(name, title, avatar_path, role_id, username, "
+        "must_change_password, created_at) VALUES (?,?,?,?,?,?,?)",
+        (name, title, avatar_path, role_id,
+         (username or "").strip() or name.strip(),
+         1 if must_change_password else 0, _now()),
     )
     conn.commit()
     return get_user(cur.lastrowid) if cur.lastrowid else None
 
 
 def update_user(user_id: int, name: str, title: str, avatar_path: str,
-                role_id=_KEEP) -> None:
+                role_id=_KEEP, username=_KEEP) -> None:
+    """更新成员档案；role_id / username 传 _KEEP 时保持原值不变。"""
     conn = database.get_conn()
-    if role_id is _KEEP:
-        conn.execute(
-            "UPDATE users SET name=?, title=?, avatar_path=? WHERE id=?",
-            (name, title, avatar_path, user_id),
-        )
-    else:
-        conn.execute(
-            "UPDATE users SET name=?, title=?, avatar_path=?, role_id=? WHERE id=?",
-            (name, title, avatar_path, role_id, user_id),
-        )
+    sets = ["name=?", "title=?", "avatar_path=?"]
+    params: list = [name, title, avatar_path]
+    if role_id is not _KEEP:
+        sets.append("role_id=?")
+        params.append(role_id)
+    if username is not _KEEP:
+        sets.append("username=?")
+        params.append(username)
+    params.append(user_id)
+    conn.execute(
+        f"UPDATE users SET {', '.join(sets)} WHERE id=?", tuple(params)
+    )
     conn.commit()
 
 
@@ -168,6 +206,16 @@ def get_password_hash(user_id: int) -> Optional[str]:
         "SELECT password_hash FROM users WHERE id=?", (user_id,)
     ).fetchone()
     return row["password_hash"] if row else None
+
+
+def set_must_change_password(user_id: int, value: bool) -> None:
+    """置位/清除“登录后必须改密”标记。"""
+    conn = database.get_conn()
+    conn.execute(
+        "UPDATE users SET must_change_password=? WHERE id=?",
+        (1 if value else 0, user_id),
+    )
+    conn.commit()
 
 
 # ---------- 项目 ----------

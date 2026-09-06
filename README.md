@@ -60,12 +60,18 @@
 
 ```
 ache-manager/
-├── main.py                 # 程序入口（配库向导 → 登录 → 主窗口）
+├── main.py                 # 程序入口（读 config.ini 连库 → 首次引导建管理员 → 登录 → 主窗口）
+├── config.example.ini      # 配置模板（已提交）；复制为 config.ini 后填写
+├── config.ini              # 实际配置（含明文密码，已被 .gitignore 忽略）
 ├── app/
 │   ├── models.py           # 数据模型与业务常量（类型/状态/看板列）
+│   ├── config.py           # config.ini 解析（连接参数 + 引导账号）
 │   ├── database.py         # MySQL 连接管理、建表与 schema 迁移
 │   ├── repository.py       # 数据访问层（所有 SQL 集中于此）
-│   ├── services.py         # 业务逻辑层（状态流转、活动日志记录）
+│   ├── errors.py           # 业务异常基类（BusinessError / PasswordNotSet）
+│   ├── permissions.py      # 权限点定义（唯一来源，含 platform_only 标记）
+│   ├── auth.py             # 鉴权内核（AuthContext / require / 可见性解析）
+│   ├── services.py         # 业务逻辑层（写操作鉴权、状态流转、活动日志记录）
 │   ├── attachments.py      # 附件落盘与清理
 │   ├── backup.py           # 自动备份（mysqldump）
 │   ├── notifier.py         # 托盘到期提醒
@@ -78,8 +84,7 @@ ache-manager/
 │       ├── board_view.py   # 泳道看板（拖拽）
 │       ├── list_view.py    # 列表视图
 │       ├── heatmap_widget.py
-│       ├── db_dialog.py    # 数据库连接配置对话框（仅首次启动 / 连接失败时弹出）
-│       ├── login_dialog.py # 登录窗口与设置 / 修改密码对话框
+│       ├── login_dialog.py # 登录窗口（用户名 + 密码）与设置 / 修改密码对话框
 │       ├── role_dialog.py  # 角色管理对话框（管理员）
 │       ├── *_dialog.py     # 各类对话框（项目/工作项/批量/成员）
 │       └── styles.qss / styles_dark.qss
@@ -89,6 +94,7 @@ ache-manager/
 │   ├── import_sqlite.py    # 1.x 旧 SQLite 数据一键导入 MySQL
 │   └── make_icon.py        # 图标生成
 ├── installer/              # Inno Setup 安装脚本与中文语言包
+├── 计划书/                 # 各版本规划文档（索引见其 README.md）
 └── scripts/build_macos.sh  # macOS 打包脚本
 ```
 
@@ -100,11 +106,52 @@ ache-manager/
 # 安装依赖（需要 uv）
 uv sync
 
+# 首次克隆后创建本地配置（config.ini 不入库）
+cp config.example.ini config.ini
+
 # 运行
 uv run python main.py
 ```
 
-首次启动会引导填写 MySQL 连接（主机 / 端口 / 账号 / 密码 / 库名，目标库不存在会自动创建），然后登录：数据库中已有成员时选择自己的档案输入密码；新库则创建第一个成员档案并设置登录密码（自动成为管理员）。连接配置保存在本机 `~/.ache-manager/db_config.json`；如需更换数据库，删除该文件后重启应用即可重新配置。
+### 配置数据库连接
+
+数据库连接信息**只在 `config.ini` 中维护，软件内不提供配置界面**。该文件含明文密码，已列入 `.gitignore`；仓库里只提交模板 `config.example.ini`。
+
+| 环境 | 配置文件位置 | 如何得到 |
+|---|---|---|
+| 开发运行 | 项目根目录 `config.ini` | `cp config.example.ini config.ini`（未手动复制时首次启动也会自动生成） |
+| 安装运行 | 与 `ache-manager.exe` 同级，如 `C:\Program Files\AcheManager\config.ini` | 安装程序自动由模板生成，需管理员权限修改 |
+
+升级安装不会覆盖已有的 `config.ini`（安装脚本带 `onlyifdoesntexist`）。
+
+```ini
+[database]
+host = 192.168.1.10      ; MySQL 服务器 IP 或域名
+port = 3306
+user = root
+password = 你的密码       ; 含 % ; # 等字符无需转义
+database = ache_manager  ; 不存在时自动创建
+
+[bootstrap]
+enabled = true           ; 仅当库中一个成员都没有时生效
+username = admin
+password = admin@123456  ; 初始密码，首次登录后强制修改
+name = 系统管理员
+title = 管理员
+```
+
+修改后重启软件生效；配置错误或连不上数据库时，软件会弹出提示并告知配置文件完整路径，然后退出。
+
+> ⚠️ 不要把真实密码写进 `config.example.ini`。变更配置项结构时，请同步修改 `config.example.ini` 与 `app/config.py` 的内置兜底模板 `_DEFAULT_CONTENT`（后者仅打包后脱离仓库运行时使用）。
+
+### 登录
+
+启动后出现登录窗口，**填写用户名和密码**登录：
+
+- **全新团队库**：首次启动按 `[bootstrap]` 自动创建管理员账号，用它登录后会立即要求修改密码。
+- **已有成员**：成员账号由管理员在「团队管理 → 新增成员」中创建，需填写**全团队唯一的登录用户名**；新成员首次登录时自行设置密码。
+- 登录用户名与显示姓名是两个独立字段：姓名允许重复，用户名不允许。
+- 忘记密码时由管理员在「团队管理 → 重置密码」处理。
 
 ### 测试
 
@@ -193,8 +240,9 @@ bash scripts/build_macos.sh
 
 | 内容 | 位置 |
 |---|---|
-| 业务数据 | 团队共享的 MySQL 数据库（连接配置见本机 `db_config.json`） |
-| 本机配置 | `~/.ache-manager/db_config.json`（连接信息 + 当前成员） |
+| 业务数据 | 团队共享的 MySQL 数据库（连接信息见 `config.ini`） |
+| 连接配置 | `config.ini`（开发：项目根目录；安装：exe 同级目录）；模板 `config.example.ini` 入库，实际配置不入库 |
+| 本机状态 | `~/.ache-manager/local_state.json`（当前登录成员 id） |
 | 附件文件 | `~/.ache-manager/attachments/`（按工作项分目录） |
 | 自动备份 | `~/.ache-manager/backups/`（mysqldump 导出，保留最近 7 份） |
 
@@ -204,8 +252,7 @@ bash scripts/build_macos.sh
 
 ## 版本历史
 
-- **2.1.0**：登录鉴权（成员选择 + 密码登录，pbkdf2 加盐哈希，首次登录设密 / 改密 / 管理员重置密码）；项目按成员授权可见，看板 / 列表 / 仪表盘 / 每日进度 / 到期提醒全部按授权过滤，管理员在项目对话框中分配项目成员；升级时既有成员默认分配到既有项目，数据平滑过渡
-- **2.0.0**：团队协作版——存储全面切换为 MySQL（弃用 SQLite 与 Git 同步），多成员实时共享数据；工作项指派、按人过滤、操作人追溯；团队管理模块（成员分角色，内置管理员 + 自定义角色，仅管理员可管理成员与角色）；成员选择向导与首次启动配库引导；提供旧 SQLite 数据迁移工具 `tools/import_sqlite.py`
+- **2.0.0**（开发中，尚未发布）：团队协作版——存储全面切换为 MySQL（弃用 SQLite 与 Git 同步），多成员实时共享数据；工作项指派、按人过滤、操作人追溯；团队管理模块（成员分角色，内置管理员 + 自定义角色，仅管理员可管理成员与角色）；登录鉴权改为**用户名 + 密码**（pbkdf2 加盐哈希，登录用户名全库唯一，首次登录设密 / 改密 / 管理员重置密码）；项目按成员授权可见，看板 / 列表 / 仪表盘 / 每日进度 / 到期提醒全部按授权过滤，管理员在项目对话框中分配项目成员；升级时既有成员默认分配到既有项目，数据平滑过渡；数据库连接改由 `config.ini` 维护（**移除软件内配库界面与首次启动配库引导**），全新数据库首次启动按 `[bootstrap]` 段自动创建管理员并强制首次改密；提供旧 SQLite 数据迁移工具 `tools/import_sqlite.py`；**权限内核与鉴权加固**（原规划的 2.0.1 阶段，已定不单独占版本号而并入本版本）——新增 `permissions.py`（21 个权限点，代码为唯一来源，含 `platform_only` 标记）与 `auth.py`（`AuthContext` / `require()` / 可见性解析），全部写操作在 service 层校验权限点与项目归属，界面隐藏按钮不再是唯一防线；补齐三个安全缺口（项目增删改无鉴权、工作项操作不校验项目归属、可见性缓存不随授权变更重算）。**行为收紧**：普通成员不再能删除项目、不再能分配项目成员，对未参与的项目连改名与查看都被拒，也不再能操作未授权项目的工作项（新建项目、编辑自己参与的项目照常可用）
 - **1.3.0**：新增软件自动更新（GitHub Releases 检查 + 静默下载升级）、每日进度时间轴展示工作项开始/结束时间
 - **1.2.0**：新增 Git 多端同步（同步管理页、JSON 快照合并导入）
 - **1.1.0**：界面全面重构与暗色主题适配、卡片式项目管理、活动时间轴、Inno Setup 安装程序

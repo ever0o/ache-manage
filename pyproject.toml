@@ -1,6 +1,6 @@
 [project]
 name = "ache-manager"
-version = "2.1.0"
+version = "2.0.0"
 description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,6 +13,9 @@ dependencies = [
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
+# 限定收集目录：默认规则含 *_test.py，会误收 tools/smoke_test.py 并在导入时
+# 执行整个冒烟脚本（建 QApplication、清空测试库）
+testpaths = ["tests"]
 
 [[tool.uv.index]]
 url = "https://pypi.tuna.tsinghua.edu.cn/simple/"

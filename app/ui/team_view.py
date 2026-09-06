@@ -48,17 +48,19 @@ class TeamView(QWidget):
             bar_layout.addWidget(btn)
         layout.addWidget(bar)
 
-        self._table = QTableWidget(0, 4)
-        self._table.setHorizontalHeaderLabels(["姓名", "职位", "角色", "加入时间"])
+        self._table = QTableWidget(0, 5)
+        self._table.setHorizontalHeaderLabels(
+            ["姓名", "登录用户名", "职位", "角色", "加入时间"])
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._table.verticalHeader().setVisible(False)
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(1, QHeaderView.Stretch)
-        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
         header.setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self._table.itemDoubleClicked.connect(lambda *_: self._edit_member())
         layout.addWidget(self._table, 1)
 
@@ -80,9 +82,10 @@ class TeamView(QWidget):
         for row, user in enumerate(self._users):
             name = user.name + ("（我）" if user.id == current_id else "")
             self._table.setItem(row, 0, QTableWidgetItem(name))
-            self._table.setItem(row, 1, QTableWidgetItem(user.title))
-            self._table.setItem(row, 2, QTableWidgetItem(user.role_name or "—"))
-            self._table.setItem(row, 3, QTableWidgetItem(user.created_at[:10]))
+            self._table.setItem(row, 1, QTableWidgetItem(user.username or "—"))
+            self._table.setItem(row, 2, QTableWidgetItem(user.title))
+            self._table.setItem(row, 3, QTableWidgetItem(user.role_name or "—"))
+            self._table.setItem(row, 4, QTableWidgetItem(user.created_at[:10]))
         if self._users:
             self._table.selectRow(0)
 
@@ -103,7 +106,7 @@ class TeamView(QWidget):
         try:
             services.create_member(
                 data["name"], data["title"], data["avatar_path"],
-                role_id=data.get("role_id"),
+                role_id=data.get("role_id"), username=data.get("username"),
             )
         except services.BusinessError as exc:
             QMessageBox.warning(self, "提示", str(exc))
@@ -124,6 +127,7 @@ class TeamView(QWidget):
             services.update_member(
                 user.id, data["name"], data["title"], data["avatar_path"],
                 role_id=data.get("role_id"),
+                username=data.get("username", repository._KEEP),
             )
         except services.BusinessError as exc:
             QMessageBox.warning(self, "提示", str(exc))

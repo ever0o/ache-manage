@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QListWidget, QMessageBox, QPushButton, QVBoxLayout,
+    QMessageBox, QPushButton, QVBoxLayout,
 )
 
 from .. import repository, services
@@ -62,46 +62,38 @@ class PasswordDialog(QDialog):
 
 
 class LoginDialog(QDialog):
-    """登录窗口：选择成员 + 输入密码；无成员时进入首次初始化流程。"""
+    """登录窗口：填写用户名与密码登录。
+
+    成员账号由管理员在「团队管理」中创建；全新团队库的管理员账号
+    由 config.ini 的 [bootstrap] 段在首次启动时自动创建。
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("登录 - ache-manager")
-        self.setMinimumWidth(420)
-        self._members = repository.list_users()
+        self.setMinimumWidth(400)
         self._user_id: int | None = None
 
         layout = QVBoxLayout(self)
-        if self._members:
-            self._build_login_form(layout)
-        else:
-            self._build_first_setup_form(layout)
-
-    # ---------- 界面 ----------
-
-    def _build_login_form(self, layout: QVBoxLayout) -> None:
-        tip = QLabel("请选择你的成员档案并输入密码：")
+        tip = QLabel("请输入你的登录用户名和密码：")
         layout.addWidget(tip)
-        self._list = QListWidget()
-        for m in self._members:
-            text = f"{m.name}（{m.title}）" if m.title else m.name
-            if m.role_name:
-                text += f"　[{m.role_name}]"
-            self._list.addItem(text)
-        self._list.setCurrentRow(0)
-        self._list.itemDoubleClicked.connect(lambda *_: self._do_login())
-        layout.addWidget(self._list)
 
         form = QFormLayout()
+        self._username_edit = QLineEdit()
+        self._username_edit.setPlaceholderText("登录用户名")
+        self._username_edit.returnPressed.connect(self._focus_password)
         self._password_edit = QLineEdit()
         self._password_edit.setEchoMode(QLineEdit.Password)
+        self._password_edit.setPlaceholderText("登录密码")
         self._password_edit.returnPressed.connect(self._do_login)
+        form.addRow("用户名", self._username_edit)
         form.addRow("密码", self._password_edit)
         layout.addLayout(form)
 
         row = QHBoxLayout()
         login_btn = QPushButton("登录")
         login_btn.setObjectName("primaryButton")
+        login_btn.setDefault(True)
         login_btn.clicked.connect(self._do_login)
         quit_btn = QPushButton("退出")
         quit_btn.clicked.connect(self.reject)
@@ -110,87 +102,67 @@ class LoginDialog(QDialog):
         row.addWidget(quit_btn)
         layout.addLayout(row)
 
-    def _build_first_setup_form(self, layout: QVBoxLayout) -> None:
-        tip = QLabel(
-            "团队数据库中还没有成员。请创建你的档案并设置登录密码"
-            "（第一位成员自动成为管理员）。")
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
-        form = QFormLayout()
-        self._name_edit = QLineEdit()
-        self._name_edit.setPlaceholderText("必填")
-        self._title_edit = QLineEdit()
-        self._title_edit.setPlaceholderText("可选，如：产品经理 / 开发工程师")
-        self._first_pwd = QLineEdit()
-        self._first_pwd.setEchoMode(QLineEdit.Password)
-        self._first_pwd.setPlaceholderText("至少 6 位")
-        self._first_pwd2 = QLineEdit()
-        self._first_pwd2.setEchoMode(QLineEdit.Password)
-        form.addRow("姓名 / 昵称", self._name_edit)
-        form.addRow("职位", self._title_edit)
-        form.addRow("登录密码", self._first_pwd)
-        form.addRow("确认密码", self._first_pwd2)
-        layout.addLayout(form)
+    # ---------- 内部 ----------
 
-        row = QHBoxLayout()
-        create_btn = QPushButton("创建并登录")
-        create_btn.setObjectName("primaryButton")
-        create_btn.clicked.connect(self._do_first_setup)
-        quit_btn = QPushButton("退出")
-        quit_btn.clicked.connect(self.reject)
-        row.addWidget(create_btn)
-        row.addStretch(1)
-        row.addWidget(quit_btn)
-        layout.addLayout(row)
-
-    # ---------- 动作 ----------
-
-    def _selected_member(self):
-        row = self._list.currentRow()
-        if 0 <= row < len(self._members):
-            return self._members[row]
-        return None
+    def _focus_password(self) -> None:
+        self._password_edit.setFocus()
 
     def _do_login(self) -> None:
-        member = self._selected_member()
-        if member is None:
-            QMessageBox.warning(self, "提示", "请先选择一个成员")
+        username = self._username_edit.text().strip()
+        password = self._password_edit.text()
+        if not username:
+            QMessageBox.warning(self, "提示", "请输入用户名")
             return
         try:
-            services.login(member.id, self._password_edit.text())
+            user = services.login(username, password)
         except services.PasswordNotSet:
-            # 旧版本迁移来的成员尚无密码：首次登录时设置
-            dlg = PasswordDialog(f"为「{member.name}」设置登录密码", parent=self)
-            if dlg.exec() != QDialog.Accepted:
+            # 管理员新建的成员尚无密码：首次登录时由本人设置
+            if not self._setup_first_password(username):
                 return
-            services.set_first_password(member.id, dlg.new_password())
+            user = repository.find_user_by_username(username)
+            if user is None:
+                return
         except services.BusinessError as exc:
             QMessageBox.warning(self, "登录失败", str(exc))
+            self._password_edit.clear()
+            self._password_edit.setFocus()
             return
-        self._user_id = member.id
-        self.accept()
 
-    def _do_first_setup(self) -> None:
-        name = self._name_edit.text().strip()
-        if not name:
-            QMessageBox.warning(self, "提示", "姓名不能为空")
+        # 引导创建的管理员首次登录必须改掉初始密码，取消则不放行
+        if user.must_change_password and not self._force_change_password(user, password):
             return
-        if self._first_pwd.text() != self._first_pwd2.text():
-            QMessageBox.warning(self, "提示", "两次输入的密码不一致")
-            return
-        try:
-            services._check_password_strength(self._first_pwd.text())
-        except services.BusinessError as exc:
-            QMessageBox.warning(self, "提示", str(exc))
-            return
-        # 第一位成员自动授予管理员角色（与 main.py 逻辑一致）
-        admin_role = next((r for r in repository.list_roles() if r.is_admin), None)
-        user = repository.create_user(
-            name, self._title_edit.text().strip(), "",
-            role_id=admin_role.id if admin_role else None)
-        repository.set_password(user.id, services.hash_password(self._first_pwd.text()))
         self._user_id = user.id
         self.accept()
+
+    def _setup_first_password(self, username: str) -> bool:
+        """账号尚无密码时引导本人设置；完成返回 True。"""
+        user = repository.find_user_by_username(username)
+        if user is None:
+            return False
+        dlg = PasswordDialog(f"为「{user.name}」设置登录密码", parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return False
+        try:
+            services.set_first_password(user.id, dlg.new_password())
+        except services.BusinessError as exc:
+            QMessageBox.warning(self, "提示", str(exc))
+            return False
+        return True
+
+    def _force_change_password(self, user, old_password: str) -> bool:
+        """强制修改初始密码；已登录验证过，无需重输原密码。"""
+        QMessageBox.information(
+            self, "首次登录",
+            "当前使用的是配置文件中的初始密码，为保障团队数据安全，请先修改密码。")
+        dlg = PasswordDialog(f"为「{user.name}」设置新登录密码", parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return False
+        try:
+            services.change_password(user.id, old_password, dlg.new_password())
+        except services.BusinessError as exc:
+            QMessageBox.warning(self, "提示", str(exc))
+            return False
+        return True
 
     # ---------- 对外 ----------
 

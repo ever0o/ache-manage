@@ -52,10 +52,15 @@ class UserDialog(QDialog):
         layout.addLayout(avatar_row)
 
         form = QFormLayout()
+        self._username_edit = QLineEdit(user.username if user else "")
+        self._username_edit.setPlaceholderText("必填，全团队唯一，用于登录")
+        # 登录用户名由管理员统一分配；本人编辑资料时仅只读展示
+        self._username_edit.setReadOnly(not with_role)
         self._name_edit = QLineEdit(user.name if user else "")
         self._name_edit.setPlaceholderText("必填")
         self._title_edit = QLineEdit(user.title if user else "")
         self._title_edit.setPlaceholderText("可选，如：产品经理 / 开发工程师")
+        form.addRow("登录用户名", self._username_edit)
         form.addRow("姓名 / 昵称", self._name_edit)
         form.addRow("职位 / 角色", self._title_edit)
         # 团队管理场景：管理员可为成员设置角色；编辑自己资料时不展示
@@ -113,6 +118,10 @@ class UserDialog(QDialog):
             self._avatar_label.setText("无头像")
 
     def _validate_accept(self) -> None:
+        if not self._username_edit.isReadOnly() \
+                and not self._username_edit.text().strip():
+            QMessageBox.warning(self, "提示", "登录用户名不能为空")
+            return
         if not self._name_edit.text().strip():
             QMessageBox.warning(self, "提示", "姓名不能为空")
             return
@@ -128,4 +137,7 @@ class UserDialog(QDialog):
         }
         if self._role_combo is not None:
             data["role_id"] = self._role_combo.currentData()
+        # 登录用户名仅管理员可改；本人编辑资料时不返回，由调用方保持原值
+        if not self._username_edit.isReadOnly():
+            data["username"] = self._username_edit.text().strip()
         return data

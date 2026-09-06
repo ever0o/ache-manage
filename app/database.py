@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """MySQL 连接管理、建表与 schema 版本迁移（团队协作版）。
 
-连接配置保存在 ~/.ache-manager/db_config.json；桌面长驻应用需处理
-MySQL wait_timeout 断连，每次执行前自动探活重连。
+连接参数来源于 config.ini（开发环境为项目根目录，打包后为 exe 同级目录），
+不再由界面维护；本机登录身份单独存 ~/.ache-manager/local_state.json。
+桌面长驻应用需处理 MySQL wait_timeout 断连，每次执行前自动探活重连。
 """
 from __future__ import annotations
 
@@ -12,17 +13,11 @@ from pathlib import Path
 import pymysql
 import pymysql.cursors
 
-APP_DIR = Path.home() / ".ache-manager"
-CONFIG_PATH = APP_DIR / "db_config.json"
+from .config import load_db_config
 
-DEFAULT_CONFIG = {
-    "host": "127.0.0.1",
-    "port": 3306,
-    "user": "root",
-    "password": "",
-    "database": "ache_manager",
-    "current_user_id": None,
-}
+APP_DIR = Path.home() / ".ache-manager"
+# 本机状态（当前登录成员 id）；与可分发的连接配置分离，避免多端互相覆盖
+LOCAL_STATE_PATH = APP_DIR / "local_state.json"
 
 
 class DatabaseUnavailable(Exception):
@@ -30,7 +25,7 @@ class DatabaseUnavailable(Exception):
 
 
 # MySQL 时代从 1 重新计版；新增迁移时递增，并在 MIGRATIONS 中追加脚本
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MIGRATIONS = {
     1: [
@@ -132,6 +127,11 @@ MIGRATIONS = {
         "INSERT IGNORE INTO project_members(project_id, user_id) "
         "SELECT p.id, u.id FROM projects p CROSS JOIN users u",
     ],
+    4: [
+        # 登录改造：users 增加登录用户名（全库唯一）与首次强制改密标记。
+        # ALTER/UPDATE 均不幂等，且既有成员的用户名需去重回填后才能建唯一索引，
+        # 因此全部步骤放在 _apply_v4 中按 schema 探测执行。
+    ],
 }
 
 _conn: "Connection | None" = None
@@ -141,36 +141,33 @@ _config: dict = {}
 # ---------- 连接配置 ----------
 
 def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
+    """数据库连接参数，全部来自 config.ini；缺失或非法时抛 ConfigError。"""
+    return load_db_config()
+
+
+def _read_local_state() -> dict:
     try:
-        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        return json.loads(LOCAL_STATE_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        pass
-    return cfg
+        return {}
 
 
-def save_config(cfg: dict) -> None:
-    global _config
-    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(
-        json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    _config = dict(cfg)
-
-
-def has_config() -> bool:
-    return CONFIG_PATH.exists()
+def _write_local_state(state: dict) -> None:
+    LOCAL_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    LOCAL_STATE_PATH.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def current_user_id() -> int | None:
-    """本机使用者（团队成员）的 id，存于本机配置而非共享数据库。"""
-    value = load_config().get("current_user_id")
+    """本机使用者（团队成员）的 id，存于本机状态文件而非共享数据库。"""
+    value = _read_local_state().get("current_user_id")
     return int(value) if value else None
 
 
 def set_current_user_id(user_id: int | None) -> None:
-    cfg = load_config()
-    cfg["current_user_id"] = user_id
-    save_config(cfg)
+    state = _read_local_state()
+    state["current_user_id"] = user_id
+    _write_local_state(state)
 
 
 # ---------- 连接 ----------
@@ -256,11 +253,8 @@ def init(config: dict | None = None) -> Connection:
     """初始化数据库连接（可重复调用：更换配置 / 测试切换库）。"""
     global _conn, _config
     close()
-    cfg = dict(DEFAULT_CONFIG)
-    if config is not None:
-        cfg.update(config)
-    else:
-        cfg.update(load_config())
+    # 显式传入（测试切换库）时直接使用，否则读取 config.ini
+    cfg = dict(config) if config is not None else load_db_config()
     try:
         raw = _connect_raw(cfg)
     except pymysql.err.OperationalError as exc:
@@ -312,7 +306,8 @@ def reset_for_test() -> None:
 
 # ---------- 迁移 ----------
 
-def _ensure_index(conn: Connection, table: str, name: str, columns: str) -> None:
+def _ensure_index(conn: Connection, table: str, name: str, columns: str,
+                  unique: bool = False) -> None:
     """索引不存在时创建（兼容不支持 CREATE INDEX IF NOT EXISTS 的 MySQL 版本）。"""
     row = conn.execute(
         "SELECT 1 FROM information_schema.statistics "
@@ -320,7 +315,8 @@ def _ensure_index(conn: Connection, table: str, name: str, columns: str) -> None
         (table, name),
     ).fetchone()
     if not row:
-        conn.execute(f"CREATE INDEX {name} ON {table}({columns})")
+        keyword = "CREATE UNIQUE INDEX" if unique else "CREATE INDEX"
+        conn.execute(f"{keyword} {name} ON {table}({columns})")
 
 
 def _has_column(conn: Connection, table: str, column: str) -> bool:
@@ -353,6 +349,56 @@ def _apply_v3(conn: Connection) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN password_hash VARCHAR(200) NULL")
 
 
+def _unique_username(conn: Connection, base: str) -> str:
+    """生成未被占用的登录用户名：以姓名为基底，重名时追加序号。"""
+    base = (base or "").strip()[:90] or "user"
+    candidate = base
+    seq = 1
+    while conn.execute(
+            "SELECT 1 FROM users WHERE username = ? LIMIT 1", (candidate,)
+    ).fetchone():
+        seq += 1
+        candidate = f"{base}{seq}"
+    return candidate
+
+
+def backfill_usernames(conn: Connection) -> int:
+    """为尚无登录用户名的成员回填：以姓名为基底，重名追加序号。返回回填条数。
+
+    除 v4 迁移外，tools/import_sqlite.py 导入旧数据后也需调用（导入发生在
+    迁移之后，旧库无 username 列，不回填则这些成员无法登录）。
+    """
+    rows = conn.execute(
+        "SELECT id, name FROM users WHERE username IS NULL OR username = '' "
+        "ORDER BY id"
+    ).fetchall()
+    for row in rows:
+        conn.execute(
+            "UPDATE users SET username = ? WHERE id = ?",
+            (_unique_username(conn, row["name"]), row["id"]),
+        )
+    if rows:
+        conn.commit()
+    return len(rows)
+
+
+def _apply_v4(conn: Connection) -> None:
+    """v4 的非幂等步骤：users 增加登录用户名（唯一）与首次强制改密标记。
+
+    既有成员无用户名，先回填（重名自动追加序号）再建唯一索引，
+    保证升级后所有人都能登录且不违反唯一约束。
+    """
+    if not _has_column(conn, "users", "username"):
+        conn.execute("ALTER TABLE users ADD COLUMN username VARCHAR(100) NULL")
+    if not _has_column(conn, "users", "must_change_password"):
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN must_change_password "
+            "TINYINT NOT NULL DEFAULT 0"
+        )
+    backfill_usernames(conn)
+    _ensure_index(conn, "users", "uk_users_username", "username", unique=True)
+
+
 def _migrate(conn: Connection) -> None:
     """按 schema_version 逐版本执行迁移脚本。"""
     conn.execute(
@@ -373,6 +419,8 @@ def _migrate(conn: Connection) -> None:
             _ensure_index(conn, "users", "idx_users_role", "role_id")
         if version == 3:
             _apply_v3(conn)
+        if version == 4:
+            _apply_v4(conn)
     conn.execute("DELETE FROM schema_version")
     conn.execute(
         "INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,)

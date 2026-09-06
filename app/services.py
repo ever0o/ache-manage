@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""业务层：状态流转校验、activity_log 自动记录、started_at/finished_at 维护等。"""
+"""业务层：鉴权校验、状态流转校验、activity_log 自动记录、started_at/finished_at 维护等。
+
+所有写操作在本层完成权限校验（auth.require）。界面层的按钮隐藏与列表过滤只是
+体验优化，不构成安全边界。
+"""
 from __future__ import annotations
 
 import hashlib
@@ -9,20 +13,16 @@ from datetime import datetime
 from typing import Optional
 
 from . import attachments as attachments_mod
+from . import auth, config
 from . import database, repository
+# 异常基类移至 errors.py，以便 auth.py 共用而不产生循环导入；此处重新导出，
+# 保持 `services.BusinessError` 与 `from app.services import BusinessError` 继续有效。
+from .errors import BusinessError, PasswordNotSet
 from .models import (
     COMPLETED_STATUSES, DEFAULT_STATUS, DOING_STATUSES, PRIORITY_LABELS,
     STATUS_TO_COLUMN, TODO_STATUSES, TYPE_STATUSES, WorkItem,
     column_status_map,
 )
-
-
-class BusinessError(ValueError):
-    """业务规则错误（如非法状态流转）。"""
-
-
-class PasswordNotSet(Exception):
-    """成员尚未设置密码（首次登录需先设密码）。"""
 
 
 def _today() -> str:
@@ -32,6 +32,11 @@ def _today() -> str:
 def _actor() -> int | None:
     """当前操作人（本机登录的团队成员）。"""
     return database.current_user_id()
+
+
+def _ctx() -> auth.AuthContext:
+    """当前操作人的鉴权上下文（权限点与可见项目一次性解析）。"""
+    return auth.context(_actor())
 
 
 # ---------- 登录与密码 ----------
@@ -58,16 +63,23 @@ def _verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(dk.hex(), hash_hex)
 
 
-def login(user_id: int, password: str):
-    """校验密码；密码未设置时抛 PasswordNotSet，错误时抛 BusinessError。"""
-    user = repository.get_user(user_id)
+def login(username: str, password: str):
+    """按登录用户名 + 密码登录。
+
+    密码未设置时抛 PasswordNotSet（引导本人首次设密）；用户名不存在与
+    密码错误返回同一提示，避免账号枚举。
+    """
+    username = (username or "").strip()
+    if not username:
+        raise BusinessError("请输入用户名")
+    user = repository.find_user_by_username(username)
     if user is None:
-        raise BusinessError("成员不存在")
-    stored = repository.get_password_hash(user_id)
+        raise BusinessError("用户名或密码错误")
+    stored = repository.get_password_hash(user.id)
     if not stored:
         raise PasswordNotSet()
     if not _verify_password(password, stored):
-        raise BusinessError("密码错误")
+        raise BusinessError("用户名或密码错误")
     return user
 
 
@@ -76,56 +88,98 @@ def _check_password_strength(password: str) -> None:
         raise BusinessError("密码至少 6 位")
 
 
+def _normalize_username(username) -> str:
+    """校验并规范登录用户名（唯一性由调用方结合场景校验）。"""
+    value = (username or "").strip() if isinstance(username, str) else ""
+    if not value:
+        raise BusinessError("登录用户名不能为空")
+    if len(value) > 100:
+        raise BusinessError("登录用户名不能超过 100 个字符")
+    return value
+
+
+def bootstrap_admin():
+    """首次启动引导：团队库中还没有任何成员时，按 config.ini [bootstrap] 建管理员。
+
+    已有成员时不做任何事，因此可安全地在每次启动时调用（幂等）。
+    新建账号带 must_change_password 标记，首次登录后强制改密。
+    返回新建的管理员；未启用引导或库非空时返回 None。
+    """
+    if repository.count_users() > 0:
+        return None
+    cfg = config.load_bootstrap_config()
+    if not cfg.get("enabled"):
+        return None
+    username = _normalize_username(cfg.get("username"))
+    password = cfg.get("password") or ""
+    _check_password_strength(password)
+    name = (cfg.get("name") or "").strip() or username
+    admin_role = next((r for r in repository.list_roles() if r.is_admin), None)
+    user = repository.create_user(
+        name, (cfg.get("title") or "").strip(), "",
+        role_id=admin_role.id if admin_role else None,
+        username=username, must_change_password=True,
+    )
+    repository.set_password(user.id, hash_password(password))
+    return user
+
+
 def set_first_password(user_id: int, password: str) -> None:
     """首次登录设置密码（仅当前无密码时允许）。"""
     if repository.get_password_hash(user_id):
         raise BusinessError("该成员已有密码，请使用修改密码")
     _check_password_strength(password)
     repository.set_password(user_id, hash_password(password))
+    repository.set_must_change_password(user_id, False)
 
 
 def change_password(user_id: int, old_password: str, new_password: str) -> None:
-    """本人修改密码：需验证旧密码。"""
+    """本人修改密码：需验证旧密码；成功后清除强制改密标记。"""
     stored = repository.get_password_hash(user_id)
     if not stored or not _verify_password(old_password, stored):
         raise BusinessError("原密码错误")
     _check_password_strength(new_password)
     repository.set_password(user_id, hash_password(new_password))
+    repository.set_must_change_password(user_id, False)
 
 
 def reset_password(user_id: int, new_password: str) -> None:
     """管理员重置成员密码。"""
-    _require_admin()
+    auth.require(_ctx(), "org.member.manage")
     if repository.get_user(user_id) is None:
         raise BusinessError("成员不存在")
     _check_password_strength(new_password)
     repository.set_password(user_id, hash_password(new_password))
 
 
-# ---------- 团队管理（角色与成员，仅管理员可操作） ----------
-
-def _require_admin() -> None:
-    if not repository.is_admin(_actor()):
-        raise BusinessError("仅管理员可执行此操作")
-
+# ---------- 组织管理：成员账号与平台角色（仅管理员可操作） ----------
 
 def create_member(name: str, title: str = "", avatar_path: str = "",
-                  role_id: int | None = None):
-    _require_admin()
+                  role_id: int | None = None, username: str | None = None):
+    auth.require(_ctx(), "org.member.manage")
     name = name.strip()
     if not name:
         raise BusinessError("姓名不能为空")
+    # 未显式指定登录用户名时以姓名为默认值
+    username = _normalize_username(username if username is not None else name)
+    if repository.username_exists(username):
+        raise BusinessError(f"登录用户名「{username}」已被占用")
     if role_id is not None and repository.get_role(role_id) is None:
         raise BusinessError("所选角色不存在")
-    return repository.create_user(name, title, avatar_path, role_id)
+    return repository.create_user(name, title, avatar_path, role_id,
+                                  username=username)
 
 
 def update_member(user_id: int, name: str, title: str, avatar_path: str,
-                  role_id=repository._KEEP) -> None:
-    _require_admin()
+                  role_id=repository._KEEP, username=repository._KEEP) -> None:
+    auth.require(_ctx(), "org.member.manage")
     name = name.strip()
     if not name:
         raise BusinessError("姓名不能为空")
+    if username is not repository._KEEP:
+        username = _normalize_username(username)
+        if repository.username_exists(username, exclude_id=user_id):
+            raise BusinessError(f"登录用户名「{username}」已被占用")
     if role_id is not repository._KEEP:
         if role_id is not None and repository.get_role(role_id) is None:
             raise BusinessError("所选角色不存在")
@@ -134,11 +188,11 @@ def update_member(user_id: int, name: str, title: str, avatar_path: str,
         if repository.is_admin(user_id) and not still_admin \
                 and repository.count_admins() <= 1:
             raise BusinessError("不能取消最后一名管理员的管理员角色")
-    repository.update_user(user_id, name, title, avatar_path, role_id)
+    repository.update_user(user_id, name, title, avatar_path, role_id, username)
 
 
 def delete_member(user_id: int) -> None:
-    _require_admin()
+    auth.require(_ctx(), "org.member.manage")
     if user_id == _actor():
         raise BusinessError("不能删除自己，请先切换到其他成员操作")
     if repository.is_admin(user_id) and repository.count_admins() <= 1:
@@ -147,7 +201,7 @@ def delete_member(user_id: int) -> None:
 
 
 def create_role(name: str):
-    _require_admin()
+    auth.require(_ctx(), "org.platform_role.manage")
     name = name.strip()
     if not name:
         raise BusinessError("角色名不能为空")
@@ -157,7 +211,7 @@ def create_role(name: str):
 
 
 def rename_role(role_id: int, name: str) -> None:
-    _require_admin()
+    auth.require(_ctx(), "org.platform_role.manage")
     name = name.strip()
     if not name:
         raise BusinessError("角色名不能为空")
@@ -172,7 +226,7 @@ def rename_role(role_id: int, name: str) -> None:
 
 
 def delete_role(role_id: int) -> None:
-    _require_admin()
+    auth.require(_ctx(), "org.platform_role.manage")
     role = repository.get_role(role_id)
     if role is None:
         raise BusinessError("角色不存在")
@@ -186,6 +240,7 @@ def delete_role(role_id: int) -> None:
 # ---------- 项目 ----------
 
 def create_project(name: str, description: str = ""):
+    auth.require(_ctx(), "project.create")
     name = name.strip()
     if not name:
         raise BusinessError("项目名不能为空")
@@ -197,6 +252,7 @@ def create_project(name: str, description: str = ""):
 
 
 def update_project(project_id: int, name: str, description: str) -> None:
+    auth.require(_ctx(), "project.update", project_id=project_id)
     name = name.strip()
     if not name:
         raise BusinessError("项目名不能为空")
@@ -205,6 +261,7 @@ def update_project(project_id: int, name: str, description: str) -> None:
 
 def delete_project(project_id: int) -> None:
     """删除项目：先清理其下工作项的附件文件，再级联删除数据。"""
+    auth.require(_ctx(), "project.delete", project_id=project_id)
     items = repository.list_work_items(project_id=project_id)
     for item in items:
         attachments_mod.cleanup_item_files(item.id)
@@ -213,7 +270,7 @@ def delete_project(project_id: int) -> None:
 
 def update_project_members(project_id: int, user_ids: list[int]) -> None:
     """管理员设置项目成员名单（全量替换）；仅被分配者可见该项目。"""
-    _require_admin()
+    auth.require(_ctx(), "project.members", project_id=project_id)
     if repository.get_project(project_id) is None:
         raise BusinessError("项目不存在")
     for uid in user_ids:
@@ -228,6 +285,7 @@ def create_work_item(project_id: int, type_: str, title: str, description: str =
                      status: Optional[str] = None, priority: str = "medium",
                      deadline: Optional[str] = None,
                      assignee_id: Optional[int] = None) -> WorkItem:
+    auth.require(_ctx(), "item.create", project_id=project_id)
     title = title.strip()
     if not title:
         raise BusinessError("标题不能为空")
@@ -253,6 +311,7 @@ def update_work_item(item_id: int, title: str, description: str, priority: str,
     item = repository.get_work_item(item_id)
     if item is None:
         raise BusinessError("工作项不存在")
+    auth.require(_ctx(), "item.update", project_id=item.project_id)
     title = title.strip()
     if not title:
         raise BusinessError("标题不能为空")
@@ -261,17 +320,28 @@ def update_work_item(item_id: int, title: str, description: str, priority: str,
     if assignee_id is not _KEEP:
         fields["assignee_id"] = assignee_id
     repository.update_work_item_fields(item_id, **fields)
-    # 非状态字段的修改不写入时间轴；状态变化由 change_status 记录
+    # 非状态字段的修改不写入时间轴；状态变化照常记录。本函数不改类型，可直接
+    # 复用已取的 item 走 _apply_status，避开 change_status 的二次鉴权。
     if status != item.status:
-        change_status(item_id, status)
+        _apply_status(item, status)
     return repository.get_work_item(item_id)
 
 
 def change_status(item_id: int, new_status: str) -> WorkItem:
-    """状态流转：校验合法性，维护 started_at/finished_at，记录 activity_log。"""
+    """状态流转：校验权限与合法性，维护 started_at/finished_at，记录 activity_log。"""
     item = repository.get_work_item(item_id)
     if item is None:
         raise BusinessError("工作项不存在")
+    auth.require(_ctx(), "item.update", project_id=item.project_id)
+    return _apply_status(item, new_status)
+
+
+def _apply_status(item: WorkItem, new_status: str) -> WorkItem:
+    """执行状态流转；调用者须已完成鉴权与工作项存在性校验。
+
+    抽出本函数是为了避开重复鉴权：若 move_item_to_column 校验过 item.move 后再调
+    change_status，会被二次校验 item.update，导致「只有拖拽权限的成员无法拖拽」。
+    """
     old_status = item.status
     if new_status == old_status:
         return item
@@ -291,7 +361,7 @@ def change_status(item_id: int, new_status: str) -> WorkItem:
         finished_at = now
     elif old_status in COMPLETED_STATUSES:
         finished_at = None
-    repository.set_status(item_id, new_status, finished_at, started_at)
+    repository.set_status(item.id, new_status, finished_at, started_at)
 
     # 自动记录每日进度
     if new_status in DOING_STATUSES and old_status not in DOING_STATUSES:
@@ -302,8 +372,20 @@ def change_status(item_id: int, new_status: str) -> WorkItem:
         action = "reopened"
     else:
         action = "updated"
-    repository.log_activity(item.project_id, item_id, action, actor_id=_actor())
-    return repository.get_work_item(item_id)
+    repository.log_activity(item.project_id, item.id, action, actor_id=_actor())
+    return repository.get_work_item(item.id)
+
+
+def _apply_status_by_id(item_id: int, new_status: str) -> WorkItem:
+    """按 id 执行状态流转，不做鉴权（调用者须已校验）。
+
+    每次都重新读取工作项，以拿到批量修改中刚写入的新类型；若沿用调用方的旧对象，
+    会用旧类型校验新状态，误报「非法状态流转」。
+    """
+    item = repository.get_work_item(item_id)
+    if item is None:
+        raise BusinessError("工作项不存在")
+    return _apply_status(item, new_status)
 
 
 def move_item_to_column(item_id: int, column_key: str) -> WorkItem:
@@ -311,12 +393,13 @@ def move_item_to_column(item_id: int, column_key: str) -> WorkItem:
     item = repository.get_work_item(item_id)
     if item is None:
         raise BusinessError("工作项不存在")
+    auth.require(_ctx(), "item.move", project_id=item.project_id)
     target = column_status_map(column_key).get(item.type)
     if target is None:
         raise BusinessError("该类型工作项不允许拖入此列")
     if target == item.status:
         return item
-    return change_status(item_id, target)
+    return _apply_status(item, target)
 
 
 def _convert_status_for_type(old_status: str, new_type: str) -> str:
@@ -359,10 +442,17 @@ def bulk_update_items(item_ids: list[int], column_key: Optional[str] = None,
 
     modified = 0
     errors: list[str] = []
+    ctx = _ctx()
     for item_id in item_ids:
         item = repository.get_work_item(item_id)
         if item is None:
             errors.append(f"工作项 #{item_id} 不存在")
+            continue
+        # 逐项校验数据归属：无权项计入跳过原因，不让整批失败
+        try:
+            auth.require(ctx, "item.update", project_id=item.project_id)
+        except auth.PermissionDenied as exc:
+            errors.append(f"「{item.title}」：{exc}")
             continue
 
         # 先校验目标列对生效类型（变更后的类型）是否允许，非法则整项跳过
@@ -395,11 +485,11 @@ def bulk_update_items(item_ids: list[int], column_key: Optional[str] = None,
             # 类型已变更：先把旧状态映射为新类型的合法状态
             mapped = _convert_status_for_type(item.status, type_)
             if mapped != current_status:
-                change_status(item_id, mapped)
+                _apply_status_by_id(item_id, mapped)
                 current_status = mapped
 
         if target is not None and target != current_status:
-            change_status(item_id, target)
+            _apply_status_by_id(item_id, target)
         modified += 1
     return modified, errors
 
@@ -408,5 +498,6 @@ def delete_work_item(item_id: int) -> None:
     item = repository.get_work_item(item_id)
     if item is None:
         return
+    auth.require(_ctx(), "item.delete", project_id=item.project_id)
     attachments_mod.cleanup_item_files(item_id)
     repository.delete_work_item(item_id)

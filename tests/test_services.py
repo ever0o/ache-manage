@@ -260,9 +260,16 @@ def test_user_and_settings(db):
     assert repository.list_users() == []
     user = repository.create_user("张三", "工程师")
     assert repository.get_user(user.id).name == "张三"
+    # 未显式指定登录用户名时以姓名兜底
+    assert user.username == "张三"
     assert len(repository.list_users()) == 1
     repository.update_user(user.id, "李四", "产品", "")
     assert repository.get_user(user.id).name == "李四"
+    # 登录用户名不随姓名变动，需显式修改
+    assert repository.get_user(user.id).username == "张三"
+    repository.update_user(user.id, "李四", "产品", "", username="lisi")
+    assert repository.get_user(user.id).username == "lisi"
+    assert repository.find_user_by_username("lisi").id == user.id
 
     assert repository.get_setting("theme", "light") == "light"
     repository.set_setting("theme", "dark")
@@ -453,33 +460,101 @@ def test_roles_and_admin_permissions(db, monkeypatch):
 
 def test_login_and_password_flow(db, monkeypatch):
     admin_role = next(r for r in repository.list_roles() if r.is_admin)
-    admin = repository.create_user("管理员", role_id=admin_role.id)
-    member = repository.create_user("成员")
+    admin = repository.create_user("管理员", role_id=admin_role.id, username="admin")
+    member = repository.create_user("成员", username="member")
     _login(monkeypatch, admin.id)
 
     # 未设置密码时登录抛 PasswordNotSet；首次设密码后生效，重复设置拒绝
     with pytest.raises(services.PasswordNotSet):
-        services.login(member.id, "any")
+        services.login("member", "any")
     services.set_first_password(member.id, "secret1")
     with pytest.raises(BusinessError):
         services.set_first_password(member.id, "secret2")
-    # 密码错误 / 正确登录；弱密码拒绝
+    # 密码错误 / 用户名不存在：同一提示，不泄露账号是否存在
+    with pytest.raises(BusinessError) as wrong_pwd:
+        services.login("member", "wrong")
+    with pytest.raises(BusinessError) as no_user:
+        services.login("nobody", "wrong")
+    assert str(wrong_pwd.value) == str(no_user.value)
+    # 空用户名直接拒绝
     with pytest.raises(BusinessError):
-        services.login(member.id, "wrong")
-    assert services.login(member.id, "secret1").id == member.id
+        services.login("   ", "secret1")
+    assert services.login("member", "secret1").id == member.id
     with pytest.raises(BusinessError):
         services.set_first_password(admin.id, "123")
     # 改密：旧密码错误拒绝，正确后可用新密码登录
     with pytest.raises(BusinessError):
         services.change_password(member.id, "wrong", "newpass1")
     services.change_password(member.id, "secret1", "newpass1")
-    assert services.login(member.id, "newpass1").id == member.id
+    assert services.login("member", "newpass1").id == member.id
     # 管理员可重置他人密码；非管理员不行
     services.reset_password(member.id, "reset123")
-    assert services.login(member.id, "reset123").id == member.id
+    assert services.login("member", "reset123").id == member.id
     _login(monkeypatch, member.id)
     with pytest.raises(BusinessError):
         services.reset_password(admin.id, "hacked1")
+
+
+def test_bootstrap_admin_creates_admin_once(db, monkeypatch):
+    """全新团队库首次启动自动建管理员；已有成员时幂等不重复创建。"""
+    monkeypatch.setattr(services.config, "load_bootstrap_config", lambda: {
+        "enabled": True, "username": "admin", "password": "init@123",
+        "name": "系统管理员", "title": "管理员",
+    })
+    admin = services.bootstrap_admin()
+    assert admin is not None and admin.username == "admin"
+    assert admin.name == "系统管理员"
+    assert admin.must_change_password is True
+    assert repository.is_admin(admin.id)
+    # 库中已有成员：再次启动不重复创建
+    assert services.bootstrap_admin() is None
+    assert repository.count_users() == 1
+    # 初始密码可登录；改密后强制改密标记被清除
+    assert services.login("admin", "init@123").id == admin.id
+    services.change_password(admin.id, "init@123", "newpass1")
+    assert repository.get_user(admin.id).must_change_password is False
+    assert services.login("admin", "newpass1").id == admin.id
+
+
+def test_bootstrap_admin_skipped_when_disabled_or_misconfigured(db, monkeypatch):
+    # 引导关闭时不动作
+    monkeypatch.setattr(services.config, "load_bootstrap_config",
+                        lambda: {"enabled": False})
+    assert services.bootstrap_admin() is None
+    assert repository.count_users() == 0
+    # 初始密码过短时报错，不留下半个账号
+    monkeypatch.setattr(services.config, "load_bootstrap_config", lambda: {
+        "enabled": True, "username": "admin", "password": "123",
+        "name": "", "title": "",
+    })
+    with pytest.raises(BusinessError):
+        services.bootstrap_admin()
+    assert repository.count_users() == 0
+
+
+def test_login_username_must_be_unique(db, monkeypatch):
+    """登录用户名全库唯一：新增/编辑成员时重名被拒绝。"""
+    admin_role = next(r for r in repository.list_roles() if r.is_admin)
+    admin = repository.create_user("管理员", role_id=admin_role.id, username="admin")
+    _login(monkeypatch, admin.id)
+
+    member = services.create_member("张三", "工程师", username="zhangsan")
+    assert member.username == "zhangsan"
+    # 新增时用户名与已有成员冲突
+    with pytest.raises(BusinessError):
+        services.create_member("张三丰", username="zhangsan")
+    # 姓名可以重名，用户名不行
+    services.create_member("张三", "另一个张三", username="zhangsan2")
+    # 编辑时改成他人已占用的用户名被拒；改回自身当前值则允许
+    with pytest.raises(BusinessError):
+        services.update_member(member.id, "张三", "工程师", "", username="admin")
+    services.update_member(member.id, "张三", "工程师", "", username="zhangsan")
+    # 未显式指定用户名时以姓名兜底
+    assert services.create_member("李四").username == "李四"
+    # 空用户名被拒绝
+    with pytest.raises(BusinessError):
+        services.create_member("王五", username="   ")
+    assert admin.username == "admin"
 
 
 # ---------- 项目可见性（按分配授权） ----------

@@ -172,7 +172,10 @@ database.current_user_id = lambda: _smoke_user.id
 try:
     from app.ui.login_dialog import LoginDialog, PasswordDialog  # noqa: E402
     _login_dlg = LoginDialog(parent=win)
-    assert _login_dlg._list.count() >= 1          # 成员列表非空走登录表单
+    # 登录界面为“用户名 + 密码”输入，不再列举成员供选择
+    assert _login_dlg._username_edit.text() == ""
+    assert _login_dlg._password_edit.text() == ""
+    assert not hasattr(_login_dlg, "_list")
     _login_dlg.deleteLater()
     PasswordDialog("修改密码", require_old=True, parent=win).deleteLater()
     assert win._team._pwd_btn.isEnabled()          # 管理员可重置密码

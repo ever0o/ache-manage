@@ -9,7 +9,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.0.0"
 
 # GitHub 仓库（owner/repo），应用内更新检查与下载基于该仓库的 Releases
 GITHUB_REPO = "ever0o/ache-manage"

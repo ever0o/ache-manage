@@ -88,6 +88,10 @@ class User:
     created_at: str
     role_id: Optional[int] = None
     role_name: str = ""
+    # 登录用户名（全库唯一）；旧数据迁移前可能为空
+    username: str = ""
+    # 为 True 时登录后必须先修改密码（首次引导创建的管理员账号）
+    must_change_password: bool = False
 
     @classmethod
     def from_row(cls, row) -> "User":
@@ -95,7 +99,9 @@ class User:
         return cls(row["id"], row["name"], row["title"] or "",
                    row["avatar_path"] or "", row["created_at"],
                    role_id=row["role_id"] if "role_id" in keys else None,
-                   role_name=row["role_name"] if "role_name" in keys and row["role_name"] else "")
+                   role_name=row["role_name"] if "role_name" in keys and row["role_name"] else "",
+                   username=row["username"] if "username" in keys and row["username"] else "",
+                   must_change_password=bool(row["must_change_password"]) if "must_change_password" in keys else False)
 
 
 @dataclass
