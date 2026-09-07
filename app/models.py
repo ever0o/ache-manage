@@ -68,15 +68,23 @@ def column_status_map(column_key: str) -> dict:
 
 @dataclass
 class Role:
-    """团队角色：内置「管理员」（is_admin=True）不可删除，其余可自定义。"""
+    """平台角色：内置「管理员」（is_admin=True）不可删除，其余可自定义。
+
+    is_company_admin（v5 新增，D3）：全局身份「公司管理员」，
+    复用 roles 表而非新建关联表（D1 单公司下公司管理员是全局角色）。
+    """
     id: int
     name: str
     is_admin: bool
     created_at: str
+    is_company_admin: bool = False
 
     @classmethod
     def from_row(cls, row) -> "Role":
-        return cls(row["id"], row["name"], bool(row["is_admin"]), row["created_at"])
+        keys = row.keys()
+        return cls(row["id"], row["name"], bool(row["is_admin"]), row["created_at"],
+                   is_company_admin=bool(row["is_company_admin"])
+                   if "is_company_admin" in keys else False)
 
 
 @dataclass
@@ -105,7 +113,8 @@ class User:
 
 
 @dataclass
-class Project:
+class Company:
+    """公司档案（D1：全库唯一单行，id 恒为 1）；名称供界面 title 等处显示（R5）。"""
     id: int
     name: str
     description: str
@@ -113,9 +122,103 @@ class Project:
     updated_at: str
 
     @classmethod
-    def from_row(cls, row) -> "Project":
+    def from_row(cls, row) -> "Company":
         return cls(row["id"], row["name"], row["description"] or "",
                    row["created_at"], row["updated_at"])
+
+
+@dataclass
+class Team:
+    """团队：公司下的组织单元，项目的直接归属者（D13：单公司下不设 company_id）。"""
+    id: int
+    name: str
+    description: str
+    created_at: str
+    updated_at: str
+    member_count: int = 0
+    project_count: int = 0
+
+    @classmethod
+    def from_row(cls, row) -> "Team":
+        keys = row.keys()
+        return cls(
+            row["id"], row["name"], row["description"] or "",
+            row["created_at"], row["updated_at"],
+            member_count=row["member_count"] if "member_count" in keys else 0,
+            project_count=row["project_count"] if "project_count" in keys else 0,
+        )
+
+
+@dataclass
+class TeamRole:
+    """团队角色（2.0.3，R3）：团队内自定义；权限点存 role_permissions。
+
+    D10 三个内置角色（is_builtin=True）：团队管理员（is_team_admin=True）、
+    团队成员、只读访客；内置角色不可删除、不可改名，权限点可调（受 D9 约束）。
+    """
+    id: int
+    team_id: int
+    name: str
+    is_team_admin: bool = False
+    is_builtin: bool = False
+    created_at: str = ""
+    member_count: int = 0
+
+    @classmethod
+    def from_row(cls, row) -> "TeamRole":
+        keys = row.keys()
+        return cls(
+            row["id"], row["team_id"], row["name"],
+            is_team_admin=bool(row["is_team_admin"]),
+            is_builtin=bool(row["is_builtin"]),
+            created_at=row["created_at"],
+            member_count=row["member_count"] if "member_count" in keys else 0,
+        )
+
+
+@dataclass
+class TeamMember:
+    """团队成员记录（2.0.3 起带团队角色）：成员资格隐式授予团队项目可见性。"""
+    team_id: int
+    user_id: int
+    role_id: Optional[int] = None
+    role_name: str = ""
+    is_team_admin: bool = False
+    joined_at: str = ""
+
+    @classmethod
+    def from_row(cls, row) -> "TeamMember":
+        keys = row.keys()
+        return cls(
+            row["team_id"], row["user_id"],
+            role_id=row["role_id"] if "role_id" in keys else None,
+            role_name=row["role_name"]
+            if "role_name" in keys and row["role_name"] else "",
+            is_team_admin=bool(row["is_team_admin"])
+            if "is_team_admin" in keys else False,
+            joined_at=row["joined_at"] if "joined_at" in keys else "",
+        )
+
+
+@dataclass
+class Project:
+    id: int
+    name: str
+    description: str
+    created_at: str
+    updated_at: str
+    # 归属团队（v5 起；允许 NULL 但业务必填，迁移期回填后不再产生 NULL）
+    team_id: Optional[int] = None
+    team_name: str = ""
+
+    @classmethod
+    def from_row(cls, row) -> "Project":
+        keys = row.keys()
+        return cls(row["id"], row["name"], row["description"] or "",
+                   row["created_at"], row["updated_at"],
+                   team_id=row["team_id"] if "team_id" in keys else None,
+                   team_name=row["team_name"]
+                   if "team_name" in keys and row["team_name"] else "")
 
 
 @dataclass

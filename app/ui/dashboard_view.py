@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QFrame, QGroupBox, QHBoxLayout, QLabel, QPushButton,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from .. import repository
 from ..models import (
     PRIORITY_LABELS, STATUS_LABELS, TYPE_LABELS, User, WorkItem,
 )
@@ -69,6 +70,9 @@ class DashboardView(QWidget):
         card = QFrame()
         card.setObjectName("userCard")
         card_layout = QHBoxLayout(card)
+        # OPT-002：拉开内边距，统计项之间留出呼吸空间
+        card_layout.setContentsMargins(16, 12, 16, 12)
+        card_layout.setSpacing(12)
 
         self._avatar_label = QLabel()
         self._avatar_label.setFixedSize(64, 64)
@@ -79,20 +83,17 @@ class DashboardView(QWidget):
         self._name_label.setObjectName("userName")
         self._title_label = QLabel("")
         self._title_label.setObjectName("userTitle")
-        self._since_label = QLabel("")
-        self._since_label.setObjectName("userTitle")
         info.addWidget(self._name_label)
         info.addWidget(self._title_label)
-        info.addWidget(self._since_label)
         card_layout.addLayout(info)
 
+        # OPT-002：弹性空间将「编辑资料」按钮与文本拉开，不再拥挤
+        card_layout.addStretch(1)
         edit_btn = QPushButton("编辑资料")
         edit_btn.clicked.connect(self.edit_profile_requested.emit)
         card_layout.addWidget(edit_btn, alignment=Qt.AlignTop)
 
-        card_layout.addStretch(1)
-
-        # 统计概览
+        # 统计概览（OPT-002：每项封装为独立小卡片，字号加大）
         self._stat_labels: dict[str, QLabel] = {}
         for key, title in (("project_count", "项目总数"), ("doing_count", "进行中"),
                            ("week_completed", "本周完成"), ("overdue_count", "已超期"),
@@ -109,6 +110,8 @@ class DashboardView(QWidget):
             box.addWidget(caption)
             wrap = QWidget()
             wrap.setObjectName("cardInner")
+            # QSS 背景/边框需要显式开启 StyledBackground 才会绘制
+            wrap.setAttribute(Qt.WA_StyledBackground, True)
             wrap.setLayout(box)
             card_layout.addWidget(wrap)
             self._stat_labels[key] = value
@@ -123,12 +126,17 @@ class DashboardView(QWidget):
         items_toolbar.addWidget(self._items_count_label)
         items_toolbar.addSpacing(12)
         self._mine_check = QCheckBox("只看我的")
-        self._mine_check.toggled.connect(lambda *_: self.mine_filter_changed.emit())
+        # BUG-007：勾选状态写入 settings 表，重建视图（重启/刷新）后恢复
+        self._mine_check.setChecked(
+            repository.get_setting("dashboard.mine_only") == "1")
+        self._mine_check.toggled.connect(self._on_mine_toggled)
         items_toolbar.addWidget(self._mine_check)
         items_toolbar.addStretch(1)
-        jump_btn = QPushButton("打开选中项目")
-        jump_btn.clicked.connect(self._jump_selected)
-        items_toolbar.addWidget(jump_btn)
+        self._jump_btn = QPushButton("打开选中项目")
+        self._jump_btn.clicked.connect(self._jump_selected)
+        # BUG-002：无选中行时置灰，避免空点击
+        self._jump_btn.setEnabled(False)
+        items_toolbar.addWidget(self._jump_btn)
         items_layout.addLayout(items_toolbar)
         self._table = QTableWidget(0, len(LIST_COLUMNS))
         self._table.setHorizontalHeaderLabels(LIST_COLUMNS)
@@ -139,7 +147,19 @@ class DashboardView(QWidget):
         self._table.doubleClicked.connect(
             lambda index: self._on_double_click(index.row())
         )
+        # BUG-002：选中变化时联动按钮可用态（以实际选中集合为准，
+        # currentRow 在清选后可能残留）
+        self._table.itemSelectionChanged.connect(
+            lambda: self._jump_btn.setEnabled(
+                bool(self._table.selectedIndexes())))
         items_layout.addWidget(self._table)
+        # BUG-005：无数据时在表格区域居中展示空态提示
+        self._empty_label = QLabel("暂无未完成工作项", self._table.viewport())
+        self._empty_label.setObjectName("emptyHint")
+        self._empty_label.setAlignment(Qt.AlignCenter)
+        self._empty_label.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._empty_label.hide()
+        self._table.viewport().installEventFilter(self)
         layout.addWidget(items_box, 1)
 
         # ---------- 完成热力图 ----------
@@ -158,12 +178,13 @@ class DashboardView(QWidget):
         if user:
             self._name_label.setText(user.name)
             self._title_label.setText(user.title or "未设置职位")
-            self._since_label.setText(f"使用起始：{user.created_at[:10]}")
+            # OPT-004：「使用起始」不再展示在首页卡片，移至编辑资料弹窗
         for key, label in self._stat_labels.items():
             label.setText(str(stats.get(key, 0)))
 
         self._items = items
-        self._items_count_label.setText(f"共 {len(items)} 项，双击可编辑")
+        self._items_count_label.setText(
+            f"共 {len(items)} 项，双击行可编辑工作项")
         self._table.setRowCount(0)
         for item in items:
             row = self._table.rowCount()
@@ -190,8 +211,16 @@ class DashboardView(QWidget):
         self._table.setColumnWidth(3, 80)
         self._table.setColumnWidth(4, 80)
         self._table.setColumnWidth(5, 70)
+        # BUG-006：截止日期列默认宽度偏小导致日期文字挤压截断
+        self._table.setColumnWidth(6, 100)
 
         self._heatmap.set_counts(heatmap_counts or {}, months=12)
+
+        # BUG-002 兼初始化：清表后信号可能不触发，统一按当前选中态校准
+        self._jump_btn.setEnabled(bool(self._table.selectedIndexes()))
+        # BUG-005：空态提示随数据显隐
+        self._empty_label.setGeometry(self._table.viewport().rect())
+        self._empty_label.setVisible(not self._items)
 
     def set_summary_provider(self, provider) -> None:
         """转发给热力图：悬停时在 tooltip 展示当日各项目开始/完成总结。"""
@@ -199,6 +228,16 @@ class DashboardView(QWidget):
 
     def mine_only(self) -> bool:
         return self._mine_check.isChecked()
+
+    def _on_mine_toggled(self, checked: bool) -> None:
+        """BUG-007：持久化勾选状态后通知主窗口刷新列表。"""
+        repository.set_setting("dashboard.mine_only", "1" if checked else "0")
+        self.mine_filter_changed.emit()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._table.viewport() and event.type() == QEvent.Resize:
+            self._empty_label.setGeometry(self._table.viewport().rect())
+        return super().eventFilter(obj, event)
 
     # ---------- 交互 ----------
 

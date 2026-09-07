@@ -1,5 +1,10 @@
 # -*- coding: utf-8 -*-
-"""团队管理视图：成员列表 + 角色管理（仅管理员可增删改）。"""
+"""成员账号视图（组织管理「成员账号」页签，7.2）：全局成员管理，仅管理员可增删改。
+
+成员列表按 6.3 隔离（2.0.4 起走唯一入口 auth.visible_users）：平台/公司
+管理员可见全部；其余成员仅见自己所属团队的成员并集。原「角色管理」按钮
+已迁至组织管理「角色权限」页签（D14 分区）。
+"""
 from __future__ import annotations
 
 from PySide6.QtWidgets import (
@@ -7,14 +12,13 @@ from PySide6.QtWidgets import (
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .. import database, repository, services
+from .. import auth, database, repository, services
 from .login_dialog import PasswordDialog
-from .role_dialog import RoleDialog
 from .user_dialog import UserDialog
 
 
 class TeamView(QWidget):
-    """团队成员管理：管理员可增删改成员与角色，普通成员只读。"""
+    """成员账号管理：管理员可增删改成员，普通成员只读（列表按 6.3 隔离）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -39,12 +43,9 @@ class TeamView(QWidget):
         self._edit_btn.clicked.connect(self._edit_member)
         self._delete_btn = QPushButton("删除成员")
         self._delete_btn.clicked.connect(self._delete_member)
-        self._role_btn = QPushButton("角色管理")
-        self._role_btn.clicked.connect(self._manage_roles)
         self._pwd_btn = QPushButton("重置密码")
         self._pwd_btn.clicked.connect(self._reset_password)
-        for btn in (self._add_btn, self._edit_btn, self._delete_btn,
-                    self._role_btn, self._pwd_btn):
+        for btn in (self._add_btn, self._edit_btn, self._delete_btn, self._pwd_btn):
             bar_layout.addWidget(btn)
         layout.addWidget(bar)
 
@@ -69,14 +70,21 @@ class TeamView(QWidget):
     # ---------- 对外 ----------
 
     def refresh(self) -> None:
-        admin = repository.is_admin(database.current_user_id())
-        for btn in (self._add_btn, self._edit_btn, self._delete_btn,
-                    self._role_btn, self._pwd_btn):
-            btn.setEnabled(admin)
-        self._hint.setText(
-            "管理员可新增、编辑、删除成员并管理角色。"
-            if admin else "当前成员不是管理员，仅可查看团队名单。")
-        self._users = repository.list_users()
+        # 按权限点分权（6.4）：org.member.manage 管成员；平台角色管理已迁至
+        # 组织管理「角色权限」页签（D14 分区）。
+        ctx = auth.context()
+        member_manage = ctx.has("org.member.manage")
+        for btn in (self._add_btn, self._edit_btn, self._delete_btn, self._pwd_btn):
+            btn.setEnabled(member_manage)
+        if member_manage:
+            self._hint.setText("管理员可新增、编辑、删除成员；角色管理见「角色权限」页签。")
+        else:
+            self._hint.setText("您没有成员账号管理权限，仅可查看成员名单。")
+        self._users = auth.visible_users(ctx)
+        self._fill_table()
+
+    def _fill_table(self) -> None:
+        """填充成员表格（含「（我）」标记、平台角色与加入时间列）。"""
         current_id = database.current_user_id()
         self._table.setRowCount(len(self._users))
         for row, user in enumerate(self._users):
@@ -149,11 +157,6 @@ class TeamView(QWidget):
         except services.BusinessError as exc:
             QMessageBox.warning(self, "提示", str(exc))
             return
-        self.refresh()
-
-    def _manage_roles(self) -> None:
-        dlg = RoleDialog(parent=self)
-        dlg.exec()
         self.refresh()
 
     def _reset_password(self) -> None:

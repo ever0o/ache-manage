@@ -28,7 +28,9 @@ class UserDialog(QDialog):
         self._user = user
         self._with_role = with_role
         self._avatar_path = user.avatar_path if user else ""
-        self.setWindowTitle("欢迎使用 ache-manager" if first_run else "编辑资料")
+        # R5：首次向导标题带公司名（database.init() 已成功，公司名可用）
+        self.setWindowTitle(
+            repository.app_title("欢迎使用") if first_run else "编辑资料")
         self.setMinimumWidth(420)
 
         layout = QVBoxLayout(self)
@@ -76,6 +78,10 @@ class UserDialog(QDialog):
                     self._role_combo.setCurrentIndex(index)
             form.addRow("团队角色", self._role_combo)
         layout.addLayout(form)
+
+        # OPT-004：使用起始不在首页卡片展示，移入编辑资料弹窗只读呈现
+        if user and user.created_at and not first_run:
+            form.addRow("使用起始", QLabel(user.created_at[:10]))
 
         buttons = QDialogButtonBox(
             QDialogButtonBox.Ok | QDialogButtonBox.Cancel

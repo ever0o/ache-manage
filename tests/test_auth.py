@@ -3,6 +3,9 @@
 
 对应计划书 10.1 中标注 2.0.1 的三条用例：普通成员调 delete_project 被拒（G1）、
 成员操作未授权项目的工作项被拒（G2）、管理员改动授权后当前会话重算可见性（G3）。
+
+2.0.2 起项目必须归属团队：可见性 = 所属团队全部项目 ∪ 直接授权（D11），
+本文件的用例按「两团队隔离」模型改写：未授权 = 项目不在成员所属团队且无直接授权。
 """
 from __future__ import annotations
 
@@ -26,6 +29,14 @@ def _admin_and_member():
     admin = repository.create_user("管理员", role_id=admin_role.id)
     member = repository.create_user("成员")
     return admin, member
+
+
+def _team(name, members=()):
+    """建团队并分配成员（未登录系统上下文下直接调用服务层）。"""
+    team = services.create_team(name)
+    if members:
+        services.set_team_members(team.id, list(members))
+    return team
 
 
 # ---------- 权限点定义契约 ----------
@@ -83,10 +94,11 @@ def test_context_without_login_is_unrestricted_system_scope(db, monkeypatch):
 
 def test_context_resolves_admin_and_member(db, monkeypatch):
     admin, member = _admin_and_member()
+    team_a = _team("团队A", members=[member.id])
+    team_b = _team("团队B")
     _login(monkeypatch, admin.id)
-    p1 = services.create_project("项目一")
-    p2 = services.create_project("项目二")
-    services.update_project_members(p1.id, [admin.id, member.id])
+    p1 = services.create_project("项目一", team_id=team_a.id)
+    p2 = services.create_project("项目二", team_id=team_b.id)
 
     admin_ctx = auth.context(admin.id)
     assert admin_ctx.is_platform_admin
@@ -97,9 +109,14 @@ def test_context_resolves_admin_and_member(db, monkeypatch):
     member_ctx = auth.context(member.id)
     assert not member_ctx.is_platform_admin
     assert member_ctx.granted == permissions.MEMBER_DEFAULT
+    # 团队成员隐式可见本团队项目（D11），看不到其他团队项目
     assert member_ctx.visible_projects == [p1.id]
     assert member_ctx.can_access_project(p1.id)
     assert not member_ctx.can_access_project(p2.id)
+
+    # 显式团队上下文按该团队收窄；不属于的团队静默降级为直接授权（D15）
+    assert auth.context(member.id, team_id=team_a.id).visible_projects == [p1.id]
+    assert auth.context(member.id, team_id=team_b.id).visible_projects == []
 
 
 def test_require_rejects_undefined_permission_key(db, monkeypatch):
@@ -138,13 +155,16 @@ def test_g1_project_write_operations_are_authorized(db, monkeypatch):
     """拦截落在 service 层，不依赖界面是否给按钮。
 
     团队成员按 D10 与 6.4「项目 CRUD 按权限点」持有 project.create / project.update，
-    故可编辑**自己参与的**项目；但无 project.delete 与 project.members，且对未参与的
-    项目连改名都被拒。2.0.0 是任何成员能改删任何项目，后者才是本次收紧的部分。
+    故可编辑**自己参与的**项目（团队内或被直接授权）；但无 project.delete 与
+    project.members，且对未参与的项目连改名都被拒。2.0.0 是任何成员能改删任何项目，
+    后者才是本次收紧的部分。
     """
     admin, member = _admin_and_member()
+    team = _team("本团队", members=[admin.id, member.id])
+    other = _team("其他团队")
     _login(monkeypatch, admin.id)
-    joined = services.create_project("参与的项目")
-    foreign = services.create_project("未参与的项目")
+    joined = services.create_project("参与的项目", team_id=team.id)
+    foreign = services.create_project("未参与的项目", team_id=other.id)
     services.update_project_members(joined.id, [admin.id, member.id])
 
     _login(monkeypatch, member.id)
@@ -175,10 +195,15 @@ def test_g1_project_write_operations_are_authorized(db, monkeypatch):
 
 
 def test_g1_member_can_create_project_and_sees_it(db, monkeypatch):
-    """project.create 保留给普通成员（D10），创建人自动成为项目成员。"""
+    """project.create 保留给普通成员（D10），但只能建到自己所属的团队（6.3）；
+    创建人自动成为项目成员，项目随即经团队可见。"""
     _admin, member = _admin_and_member()
+    other = _team("他人团队")
+    team = _team("我的团队", members=[member.id])
     _login(monkeypatch, member.id)
-    project = services.create_project("自建项目")
+    with pytest.raises(services.BusinessError):
+        services.create_project("越权团队的项目", team_id=other.id)
+    project = services.create_project("自建项目", team_id=team.id)
     assert member.id in repository.list_project_members(project.id)
     assert project.id in repository.visible_project_ids(member.id)
 
@@ -188,10 +213,11 @@ def test_g1_member_can_create_project_and_sees_it(db, monkeypatch):
 def test_g2_member_blocked_from_unauthorized_project_items(db, monkeypatch):
     """按 id 直接操作未授权项目的工作项一律被拒（原过滤只在 UI 层）。"""
     admin, member = _admin_and_member()
+    team_a = _team("团队A", members=[member.id])
+    team_b = _team("团队B")
     _login(monkeypatch, admin.id)
-    p1 = services.create_project("项目一")
-    p2 = services.create_project("项目二")
-    services.update_project_members(p1.id, [admin.id, member.id])
+    p1 = services.create_project("项目一", team_id=team_a.id)
+    p2 = services.create_project("项目二", team_id=team_b.id)
     foreign = services.create_work_item(p2.id, "task", "他人项目的任务")
     own = services.create_work_item(p1.id, "task", "自己项目的任务")
 
@@ -227,8 +253,9 @@ def test_g2_move_only_grant_is_not_blocked_by_status_auth(db, monkeypatch):
     2.0.3 的自定义团队角色会真实出现该权限组合。
     """
     admin, member = _admin_and_member()
+    team = _team("团队A", members=[admin.id, member.id])
     _login(monkeypatch, admin.id)
-    project = services.create_project("项目一")
+    project = services.create_project("项目一", team_id=team.id)
     services.update_project_members(project.id, [admin.id, member.id])
     item = services.create_work_item(project.id, "task", "任务")
 
@@ -248,10 +275,11 @@ def test_g2_move_only_grant_is_not_blocked_by_status_auth(db, monkeypatch):
 def test_g2_bulk_update_skips_unauthorized_items_only(db, monkeypatch):
     """批量修改逐项校验：越权项计入跳过原因，不让整批失败。"""
     admin, member = _admin_and_member()
+    team_a = _team("团队A", members=[member.id])
+    team_b = _team("团队B")
     _login(monkeypatch, admin.id)
-    p1 = services.create_project("项目一")
-    p2 = services.create_project("项目二")
-    services.update_project_members(p1.id, [admin.id, member.id])
+    p1 = services.create_project("项目一", team_id=team_a.id)
+    p2 = services.create_project("项目二", team_id=team_b.id)
     own = services.create_work_item(p1.id, "task", "自己的任务")
     foreign = services.create_work_item(p2.id, "task", "他人的任务")
 
@@ -269,8 +297,9 @@ def test_bulk_type_change_validates_status_against_new_type(db, monkeypatch):
     沿用调用方的旧对象会用旧类型校验新状态，误报「非法状态流转」。
     """
     admin, member = _admin_and_member()
+    team = _team("团队A", members=[admin.id, member.id])
     _login(monkeypatch, admin.id)
-    project = services.create_project("项目一")
+    project = services.create_project("项目一", team_id=team.id)
     services.update_project_members(project.id, [admin.id, member.id])
     item = services.create_work_item(project.id, "task", "任务")
 
@@ -290,8 +319,10 @@ def test_g3_visibility_recomputed_after_external_grant_change(db, monkeypatch):
     from app.ui.main_window import MainWindow
 
     admin, member = _admin_and_member()
+    # member 不属于任何团队，仅靠直接授权可见 p1（D11 直接授权路径不受团队影响）
+    team = _team("团队A", members=[admin.id])
     _login(monkeypatch, admin.id)
-    p1 = services.create_project("项目一")
+    p1 = services.create_project("项目一", team_id=team.id)
     services.update_project_members(p1.id, [admin.id, member.id])
 
     _login(monkeypatch, member.id)
@@ -312,3 +343,42 @@ def test_g3_visibility_recomputed_after_external_grant_change(db, monkeypatch):
         assert window._current_nav == "projects"
     finally:
         window.close()
+
+
+# ---------- 6.3：可见成员名单（auth.visible_users，R4 唯一入口） ----------
+
+def test_visible_users_isolated_by_team(db, monkeypatch):
+    """普通成员仅见所属各团队成员的并集；管理员全量；无团队成员仅含自己（D11）。
+
+    成员账号页签、指派下拉、每日进度筛选、项目成员勾选区均以此为唯一名单，
+    隔离只需验证本函数（8.1：可见性收敛到一处）。
+    """
+    admin, member = _admin_and_member()
+    outsider = repository.create_user("无关成员")
+    _team("团队A", members=[admin.id, member.id])
+    _team("团队B", members=[outsider.id])
+
+    # 普通成员：本团队并集，看不到其他团队成员
+    assert {u.name for u in auth.visible_users(auth.context(member.id))} \
+        == {"管理员", "成员"}
+
+    # 团队切换器不改变名单语义：始终是全部所属团队的成员并集
+    _login(monkeypatch, member.id)
+    assert {u.name for u in auth.visible_users(auth.context())} \
+        == {"管理员", "成员"}
+
+    # 平台管理员：全量
+    assert {u.name for u in auth.visible_users(auth.context(admin.id))} \
+        == {"管理员", "成员", "无关成员"}
+
+    # 一个团队都不属于（D11）：仅含自己，指派/筛选下拉至少可用
+    loner = repository.create_user("独行者")
+    assert [u.name for u in auth.visible_users(auth.context(loner.id))] \
+        == ["独行者"]
+
+    # 公司管理员同样全量（6.3：单公司即全公司）
+    company_role = next(
+        r for r in repository.list_roles() if getattr(r, "is_company_admin", False))
+    company_admin = repository.create_user("公司管理员", role_id=company_role.id)
+    assert {u.name for u in auth.visible_users(auth.context(company_admin.id))} \
+        == {"管理员", "成员", "无关成员", "独行者", "公司管理员"}

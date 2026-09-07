@@ -80,3 +80,40 @@ MEMBER_DEFAULT: frozenset = frozenset(
     k for k in PERMISSIONS
     if not k.startswith("org.") and k not in ("project.delete", "project.members")
 )
+
+#: 公司管理员默认集（D3，6.4 能力矩阵）：维护公司档案、管理全公司团队与项目、
+#: 工作项操作、跨团队可见；但不能管理全局成员账号与平台角色（平台管理员专属）。
+#: 与平台管理员一样属结构性权限，硬编码在此不开放自定义，避免没人能管公司的死锁。
+COMPANY_ADMIN_DEFAULT: frozenset = frozenset(
+    k for k in PERMISSIONS
+    if k not in ("org.member.manage", "org.platform_role.manage")
+)
+
+
+# ---------- 内置团队角色的默认授权（D10，2.0.3 起生效） ----------
+# 2.0.3 起普通成员的权限来自 role_permissions 表（按团队角色，6.2 第二阶段），
+# 以下集合是 v6 迁移为内置角色写入 role_permissions 的默认值；代码仍是唯一
+# 权威来源，内置角色被调整后以库内授予关系为准。
+
+#: 内置「团队管理员」：非 platform_only 全部权限点（D9 规则 C 底线）。
+#: is_team_admin 结构性能力（成员分配、角色授权）由服务层单独校验，
+#: 不依赖本集合；权限点集仅驱动导航与页签可见性。
+TEAM_ADMIN_DEFAULT: frozenset = frozenset(
+    set(PERMISSIONS) - platform_only_keys()
+)
+
+#: 内置「团队成员」：与 MEMBER_DEFAULT 一致。D10 字面集含 project.members，
+#: 按 11.2 注保守排除（只收紧不放宽），下放与否留待后续决策。
+TEAM_MEMBER_DEFAULT: frozenset = MEMBER_DEFAULT
+
+#: 内置「只读访客」：各模块 *.view（D10）。
+TEAM_GUEST_DEFAULT: frozenset = frozenset(
+    k for k in PERMISSIONS if k.endswith(".view")
+)
+
+
+def assert_known_keys(keys) -> None:
+    """校验权限点 key 均已定义：拼错的 key 属编程缺陷，不能被静默吞掉
+    （与 require() 对未定义 key 抛 KeyError 的同一立场）。"""
+    for key in keys:
+        PERMISSIONS[key]  # 未定义时抛 KeyError

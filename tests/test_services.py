@@ -2,7 +2,7 @@
 """services 核心逻辑单元测试：状态流转、activity_log、started_at/finished_at、看板规则。"""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -10,8 +10,17 @@ from app import database, repository, services
 from app.services import BusinessError
 
 
-def _make_project(name="项目A"):
-    return services.create_project(name)
+def _default_team_id() -> int:
+    """取或建一个测试团队（2.0.2 起项目必须归属团队，reset 后需懒建）。"""
+    teams = repository.list_teams()
+    if teams:
+        return teams[0].id
+    return services.create_team("测试团队").id
+
+
+def _make_project(name="项目A", **kwargs):
+    kwargs.setdefault("team_id", _default_team_id())
+    return services.create_project(name, **kwargs)
 
 
 def _make_item(project, type_="task", title="测试项", **kwargs):
@@ -52,6 +61,35 @@ def test_create_work_item_rejects_bad_status(db):
     project = _make_project()
     with pytest.raises(BusinessError):
         services.create_work_item(project.id, "task", "x", status="closed")
+
+
+# ---------- 仪表盘统计口径（BUG-003 固化） ----------
+
+def test_dashboard_stats_scope(db):
+    """固化仪表盘统计口径（repository.dashboard_stats）：
+
+    - todo/open（待处理）不计入进行中，fixing 计入；
+    - 超期 = deadline<今天 且未完成；
+    - project_count 计入全部可见项目；白名单外不计。
+    """
+    yesterday = (date.today() - timedelta(days=1)).isoformat()
+    p = _make_project()
+    _make_item(p, type_="task", title="待处理")                       # todo
+    _make_item(p, type_="bug", title="新建")                          # open
+    _make_item(p, type_="task", title="进行中", status="doing")
+    _make_item(p, type_="bug", title="修复中", status="fixing")
+    _make_item(p, type_="task", title="已完成", status="done")
+    _make_item(p, type_="task", title="已超期", deadline=yesterday)   # 超期的 todo
+    other = _make_project("其他项目")
+    _make_item(other, type_="task", title="不可见进行中", status="doing")
+
+    stats = repository.dashboard_stats(None, [p.id])
+    assert stats["project_count"] == 1
+    assert stats["doing_count"] == 2
+    assert stats["overdue_count"] == 1
+    # current_user_id=None 时「我的」口径为 0
+    assert stats["my_doing_count"] == 0
+    assert stats["my_overdue_count"] == 0
 
 
 # ---------- 状态流转与 activity_log ----------
@@ -400,10 +438,12 @@ def _login(monkeypatch, user_id):
 
 
 def test_roles_and_admin_permissions(db, monkeypatch):
-    # 初始只有内置管理员角色；迁移后既有成员默认升为管理员，新库无成员
+    # v5 起保留内置「管理员」与内置「公司管理员」两个角色，供鉴权用例直接取用
     roles = repository.list_roles()
-    assert len(roles) == 1 and roles[0].is_admin
-    admin_role = roles[0]
+    assert len(roles) == 2
+    admin_role = next(r for r in roles if r.is_admin)
+    # 迁移第 9 步：既有平台管理员角色被追加公司管理员身份
+    assert admin_role.is_company_admin
 
     # 普通成员（无角色）不能管理团队
     member = repository.create_user("张三")
@@ -453,7 +493,8 @@ def test_roles_and_admin_permissions(db, monkeypatch):
     services.rename_role(role.id, "测试工程师")
     assert repository.get_role(role.id).name == "测试工程师"
     services.delete_role(role.id)
-    assert len(repository.list_roles()) == 1
+    # 仅剩两个内置角色：管理员 + 公司管理员
+    assert len(repository.list_roles()) == 2
 
 
 # ---------- 登录与密码 ----------
@@ -560,24 +601,27 @@ def test_login_username_must_be_unique(db, monkeypatch):
 # ---------- 项目可见性（按分配授权） ----------
 
 def test_project_visibility_by_assignment(db, monkeypatch):
+    """可见性 = 所属团队全部项目 ∪ 直接授权项目（D11），各查询口径一致。"""
     admin_role = next(r for r in repository.list_roles() if r.is_admin)
     admin = repository.create_user("管理员", role_id=admin_role.id)
     member = repository.create_user("成员")
-    _login(monkeypatch, admin.id)
 
-    p1 = services.create_project("项目一")
-    p2 = services.create_project("项目二")
+    team_a = services.create_team("团队A")
+    team_b = services.create_team("团队B")
+    _login(monkeypatch, admin.id)
+    p1 = services.create_project("项目一", team_id=team_a.id)
+    p2 = services.create_project("项目二", team_id=team_b.id)
     _make_item(p1, title="P1任务")
     _make_item(p2, title="P2任务")
 
-    # 管理员不受限；未分配成员看不到任何项目（各查询口径一致返回空）
+    # 管理员不受限；未入团且未授权的成员看不到任何项目（各查询口径一致返回空）
     assert repository.visible_project_ids(admin.id) is None
     assert repository.visible_project_ids(member.id) == []
     assert repository.list_projects([]) == []
     assert repository.list_work_items(project_ids=[]) == []
     assert repository.dashboard_stats(member.id, [])["project_count"] == 0
 
-    # 分配后可见且仅见被分配项目（项目列表与工作项同步过滤）
+    # 直接授权后可见且仅见被授权项目（项目列表与工作项同步过滤）
     services.update_project_members(p1.id, [admin.id, member.id])
     visible = repository.visible_project_ids(member.id)
     assert visible == [p1.id]
@@ -586,12 +630,23 @@ def test_project_visibility_by_assignment(db, monkeypatch):
     assert titles == ["P1任务"]
     assert repository.dashboard_stats(member.id, visible)["project_count"] == 1
 
-    # 非管理员不能改成员名单；自己新建的项目自动可见
+    # 加入 team_a 后隐式可见团队全部项目；team_b 的 p2 仍不可见（R2 数据隔离）
+    services.set_team_members(team_a.id, [member.id])
+    visible = repository.visible_project_ids(member.id)
+    assert p1.id in visible and p2.id not in visible
+
+    # 切换到 team_b 视角：非团队成员静默降级为直接授权集（D5/D15）
+    assert repository.visible_project_ids(member.id, team_b.id) == [p1.id]
+    assert p1.id in repository.visible_project_ids(member.id, team_a.id)
+
+    # 非管理员不能改成员名单；只能在自己所属的团队下新建项目
     _login(monkeypatch, member.id)
     with pytest.raises(BusinessError):
         services.update_project_members(p2.id, [member.id])
-    p3 = services.create_project("项目三")
+    p3 = services.create_project("项目三", team_id=team_a.id)
     assert p3.id in repository.visible_project_ids(member.id)
+    with pytest.raises(BusinessError):
+        services.create_project("项目四", team_id=team_b.id)
 
     # 删除成员同时移除其项目分配；删除项目同时清理分配表
     _login(monkeypatch, admin.id)

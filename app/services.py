@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Optional
 
 from . import attachments as attachments_mod
-from . import auth, config
+from . import auth, config, permissions
 from . import database, repository
 # 异常基类移至 errors.py，以便 auth.py 共用而不产生循环导入；此处重新导出，
 # 保持 `services.BusinessError` 与 `from app.services import BusinessError` 继续有效。
@@ -237,26 +237,242 @@ def delete_role(role_id: int) -> None:
     repository.delete_role(role_id)
 
 
+# ---------- 组织管理：公司档案与团队（D2） ----------
+
+def update_company(name: str, description: str) -> None:
+    """编辑公司档案（R5：名称供界面 title 显示，改后需刷新已开窗口标题）。"""
+    auth.require(_ctx(), "org.company.edit")
+    name = name.strip()
+    if not name:
+        raise BusinessError("公司名称不能为空")
+    if len(name) > 200:
+        raise BusinessError("公司名称不能超过 200 个字符")
+    repository.update_company(name, description.strip())
+
+
+def create_team(name: str, description: str = ""):
+    auth.require(_ctx(), "org.team.manage")
+    name = name.strip()
+    if not name:
+        raise BusinessError("团队名不能为空")
+    if any(t.name == name for t in repository.list_teams()):
+        raise BusinessError(f"团队「{name}」已存在")
+    return repository.create_team(name, description.strip())
+
+
+def update_team(team_id: int, name: str, description: str) -> None:
+    auth.require(_ctx(), "org.team.manage")
+    name = name.strip()
+    if not name:
+        raise BusinessError("团队名不能为空")
+    if repository.get_team(team_id) is None:
+        raise BusinessError("团队不存在")
+    if any(t.name == name and t.id != team_id for t in repository.list_teams()):
+        raise BusinessError(f"团队「{name}」已存在")
+    repository.update_team(team_id, name, description.strip())
+
+
+def delete_team(team_id: int) -> None:
+    """删除团队：项目随外键级联删除，先清理其下工作项的附件文件。"""
+    auth.require(_ctx(), "org.team.manage")
+    if repository.get_team(team_id) is None:
+        raise BusinessError("团队不存在")
+    for project in repository.list_projects():
+        if project.team_id == team_id:
+            for item in repository.list_work_items(project_id=project.id):
+                attachments_mod.cleanup_item_files(item.id)
+    repository.delete_team(team_id)
+
+
+def set_team_members(team_id: int, user_ids: list[int],
+                     role_ids: Optional[dict[int, int]] = None) -> None:
+    """设置团队成员名单（全量替换，可携带团队角色）；成员资格隐式授予该团队
+    全部项目可见性。
+
+    授权双路径（6.4 能力矩阵）：org.team.manage（平台/公司管理员）或本团队
+    团队管理员。团队管理员不得指派/撤销团队管理员身份（该能力仅平台/公司
+    管理员持有）；名单调整不得清零该团队的团队管理员（6.6 最后管理员保护，
+    按团队计数）。
+    """
+    ctx = _ctx()
+    if repository.get_team(team_id) is None:
+        raise BusinessError("团队不存在")
+    # org.team.manage 为 platform_only（D9 规则 C），团队角色不可能持有，
+    # 故此处即「平台/公司管理员」的结构性身份判定
+    is_global_manager = ctx.is_platform_admin or ctx.is_company_admin
+    if not is_global_manager \
+            and not repository.is_team_admin(ctx.user_id, team_id):
+        raise auth.PermissionDenied("仅管理员或团队管理员可管理团队成员")
+    new_ids = list(dict.fromkeys(user_ids))
+    for uid in new_ids:
+        if repository.get_user(uid) is None:
+            raise BusinessError("存在无效成员")
+    role_map = dict(role_ids or {})
+    # 角色归属校验：被指派角色必须属于本团队（防跨团队指派，防提权）
+    role_objs = {}
+    for rid in set(role_map.values()):
+        if rid is None:
+            continue
+        role = repository.get_team_role(rid)
+        if role is None or role.team_id != team_id:
+            raise BusinessError("所选团队角色不属于该团队")
+        role_objs[rid] = role
+    old_admins = {
+        m.user_id for m in repository.team_members_detail(team_id)
+        if m.is_team_admin
+    }
+
+    def _will_be_admin(uid: int) -> bool:
+        if uid in role_map:
+            role = role_objs.get(role_map[uid])
+            return bool(role and role.is_team_admin)
+        return uid in old_admins
+
+    if not is_global_manager:
+        # D9：团队管理员不能改变任何成员的管理员身份（含显式保留管理员角色）
+        for uid in new_ids:
+            if uid in role_map:
+                role = role_objs.get(role_map[uid])
+                if bool(role and role.is_team_admin) != (uid in old_admins):
+                    raise BusinessError("团队管理员不能指派或撤销团队管理员身份")
+    # 最后管理员保护：新名单中至少保留一名团队管理员
+    if repository.count_team_admins(team_id) > 0 \
+            and not any(_will_be_admin(uid) for uid in new_ids):
+        raise BusinessError("不能移除该团队最后一名团队管理员")
+    repository.set_team_members(team_id, new_ids, role_map)
+
+
+# ---------- 组织管理：团队角色与授权（R3，2.0.3） ----------
+
+def _require_team_role_manage(ctx: auth.AuthContext, team_id: int) -> None:
+    """团队角色管理双路径授权（6.4）：org.role.manage 或本团队团队管理员。
+
+    is_team_admin 属结构性能力由服务层特判，不走权限点，避免自建管理员角色
+    造成「谁能建管理员」的死锁。
+    """
+    if ctx.has("org.role.manage") or repository.is_team_admin(ctx.user_id, team_id):
+        return
+    raise auth.PermissionDenied("仅管理员或团队管理员可管理团队角色")
+
+
+def create_team_role(team_id: int, name: str):
+    """新建团队自定义角色；不产生团队管理员（is_team_admin 仅内置角色持有）。"""
+    ctx = _ctx()
+    if repository.get_team(team_id) is None:
+        raise BusinessError("团队不存在")
+    _require_team_role_manage(ctx, team_id)
+    name = name.strip()
+    if not name:
+        raise BusinessError("角色名不能为空")
+    if any(r.name == name for r in repository.list_team_roles(team_id)):
+        raise BusinessError(f"角色「{name}」已存在")
+    return repository.create_team_role(team_id, name)
+
+
+def rename_team_role(role_id: int, name: str) -> None:
+    role = repository.get_team_role(role_id)
+    if role is None:
+        raise BusinessError("角色不存在")
+    _require_team_role_manage(_ctx(), role.team_id)
+    name = name.strip()
+    if not name:
+        raise BusinessError("角色名不能为空")
+    if role.is_builtin:
+        raise BusinessError("内置角色不可重命名")
+    if any(r.name == name and r.id != role_id
+           for r in repository.list_team_roles(role.team_id)):
+        raise BusinessError(f"角色「{name}」已存在")
+    repository.rename_team_role(role_id, name)
+
+
+def delete_team_role(role_id: int) -> None:
+    """删除团队角色；成员角色置空（auth 兜底 MEMBER_DEFAULT），权限点级联清除。
+
+    自建角色不持有 is_team_admin，正常不会清零管理员；is_team_admin 判定
+    仅作为防御（若未来数据异常，仍不能删掉最后的管理员角色）。
+    """
+    role = repository.get_team_role(role_id)
+    if role is None:
+        raise BusinessError("角色不存在")
+    _require_team_role_manage(_ctx(), role.team_id)
+    if role.is_builtin:
+        raise BusinessError("内置角色不可删除")
+    if role.is_team_admin and repository.count_team_admins(role.team_id) <= 1:
+        raise BusinessError("不能移除该团队最后一名团队管理员")
+    repository.delete_team_role(role_id)
+
+
+def set_team_role_permissions(role_id: int, keys: list[str]) -> None:
+    """全量替换团队角色的权限点（D9 复校：C 对所有人生效，A 仅约束团队管理员）。
+
+    内置角色的权限点集可调整（6.6 仅保护删除与改名）；团队管理员角色被裁剪
+    后，其结构性能力（成员分配、角色授权）仍由服务层 is_team_admin 特判保障，
+    不会死锁。
+    """
+    role = repository.get_team_role(role_id)
+    if role is None:
+        raise BusinessError("角色不存在")
+    ctx = _ctx()
+    _require_team_role_manage(ctx, role.team_id)
+    # 拼错的权限点 key 属编程缺陷（与 require() 同一立场），不能被静默吞掉
+    permissions.assert_known_keys(keys)
+    # D9 规则 C（服务端复校，防绕过界面直接调用）：platform_only 永不进团队角色，
+    # 对平台管理员同样生效
+    banned = sorted(set(keys) & permissions.platform_only_keys())
+    if banned:
+        raise BusinessError(
+            f"权限点「{permissions.label_of(banned[0])}」不开放给团队角色")
+    # D9 规则 A（服务端复校）：仅团队管理员路径受限。注意判定用结构性身份
+    # 而非 ctx.has("org.role.manage")——后者可能来自团队角色权限点（内置团队
+    # 管理员角色的默认集即含它），若据此豁免，团队管理员可绕过 A 规则提权。
+    # 平台/公司管理员本就持有全量权限，对其施加 A 无意义（计划书 6.5）。
+    if not (ctx.is_platform_admin or ctx.is_company_admin):
+        own = set(repository.permission_keys_for_roles(
+            repository.role_ids_of_user(ctx.user_id)))
+        excess = sorted(set(keys) - own)
+        if excess:
+            raise BusinessError(
+                f"不能授出自身未持有的权限点「{permissions.label_of(excess[0])}」")
+    repository.set_role_permissions(role_id, keys)
+
+
 # ---------- 项目 ----------
 
-def create_project(name: str, description: str = ""):
+def _ensure_project_team_scope(ctx: auth.AuthContext, team_id: Optional[int]) -> None:
+    """项目归属团队的公共校验：归属必填；非管理员只能建到自己所属的团队。"""
+    if repository.get_team(team_id) is None:
+        raise BusinessError("项目必须归属一个已存在的团队")
+    if not (ctx.is_platform_admin or ctx.is_company_admin) \
+            and not repository.is_team_member(ctx.user_id, team_id):
+        raise BusinessError("只能在自己所属的团队下新建项目")
+
+
+def create_project(name: str, description: str = "",
+                   team_id: Optional[int] = None):
     auth.require(_ctx(), "project.create")
     name = name.strip()
     if not name:
         raise BusinessError("项目名不能为空")
-    project = repository.create_project(name, description)
+    ctx = _ctx()
+    _ensure_project_team_scope(ctx, team_id)
+    project = repository.create_project(name, description, team_id)
     # 创建人自动成为项目成员，保证自己可见；管理员不受可见性限制
     if _actor():
         repository.assign_project_member(project.id, _actor())
     return project
 
 
-def update_project(project_id: int, name: str, description: str) -> None:
+def update_project(project_id: int, name: str, description: str,
+                   team_id=repository._KEEP) -> None:
     auth.require(_ctx(), "project.update", project_id=project_id)
     name = name.strip()
     if not name:
         raise BusinessError("项目名不能为空")
-    repository.update_project(project_id, name, description)
+    if team_id is not repository._KEEP:
+        # 调整项目归属改变团队隔离边界，属组织管理能力，普通成员不可为
+        auth.require(_ctx(), "org.team.manage")
+        _ensure_project_team_scope(_ctx(), team_id)
+    repository.update_project(project_id, name, description, team_id)
 
 
 def delete_project(project_id: int) -> None:

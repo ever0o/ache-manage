@@ -18,7 +18,8 @@ def qapp():
 def test_type_filter_checkbox_filters_list(qapp, db):
     from app.ui.main_window import MainWindow
 
-    project = services.create_project("筛选测试")
+    team = services.create_team("筛选团队")
+    project = services.create_project("筛选测试", team_id=team.id)
     services.create_work_item(project.id, "requirement", "需求1")
     services.create_work_item(project.id, "task", "任务1")
     services.create_work_item(project.id, "bug", "Bug1")

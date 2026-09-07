@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
 from ..models import (
     DEFAULT_STATUS, PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER,
 )
-from .. import repository
+from .. import auth, repository
 
 
 class BulkItemDialog(QDialog):
@@ -37,7 +37,8 @@ class BulkItemDialog(QDialog):
 
         self._assignee_combo = QComboBox()
         self._assignee_combo.addItem("未指派", None)
-        for user in repository.list_users():
+        # 指派名单按 6.3 隔离（R4 唯一入口）：普通成员仅见同团队成员
+        for user in auth.visible_users(auth.context()):
             self._assignee_combo.addItem(user.name, user.id)
         form.addRow("指派人", self._assignee_combo)
 

@@ -9,11 +9,11 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPushButton,
-    QStackedWidget, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QStackedWidget, QStyle, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
     QListWidget,
 )
 
-from .. import auth, backup, database, notifier, repository, resource_path, services, updater
+from .. import auth, backup, database, notifier, permissions, repository, resource_path, services, updater
 from ..models import PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER
 from ..theme import apply_theme
 from ..version import APP_VERSION
@@ -21,12 +21,13 @@ from .board_view import BoardView
 from .bulk_edit_dialog import BulkEditDialog
 from .bulk_item_dialog import BulkItemDialog
 from .daily_view import DailyView
-from .dashboard_view import DashboardView, format_day_summary
+from .dashboard_view import DashboardView, format_day_summary, make_avatar_pixmap
+from .heatmap_widget import months_ago_first
 from .list_view import ListView
 from .login_dialog import PasswordDialog
+from .org_view import OrgView
 from .project_dialog import ProjectDialog
 from .projects_view import ProjectsView
-from .team_view import TeamView
 from .update_dialog import UpdateDialog
 from .user_dialog import UserDialog
 from .workitem_dialog import WorkItemDialog
@@ -38,8 +39,12 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("ache-manager 项目管理")
+        # R5/缺陷清单 OPT-003：标题仅展示公司名（去掉「- 项目管理」后缀，
+        # 公司名变更后由 _apply_company_title 即时刷新）
+        self.setWindowTitle(repository.company_name() or "ache-manager")
         self.resize(1200, 760)
+        # OPT-001：状态栏不再显示内容（当前成员移至右上角用户菜单）
+        self.statusBar().hide()
         if ICON_PATH.exists():
             self.setWindowIcon(QIcon(str(ICON_PATH)))
 
@@ -53,17 +58,24 @@ class MainWindow(QMainWindow):
         self._keyword = ""
         self._notified: set[tuple[int, str]] = set()
         self._really_quit = False
+        # 退出登录标记：由 main() 检查，决定回到登录窗口还是结束进程
+        self._logged_out = False
         self._latest_release: dict | None = None
         self._check_worker: updater.UpdateCheckWorker | None = None
 
         # 鉴权上下文与可见项目白名单（None=不受限）。补 G3：不再只在构造时算一次，
         # 页面切换、从托盘唤回、定时提醒前均重算，使其他会话的授权改动能被感知。
+        # 2.0.2：白名单随团队上下文（D5 切换器）收窄，重算逻辑不变。
         self._auth: auth.AuthContext | None = None
         self._visible: list[int] | None = None
-        self._refresh_visibility()
+        # R4：导航模块 key 列表（row→key 映射的 key 侧），由 rebuild_nav 维护
+        self._nav_keys: list[str] = []
 
         self._build_central()
         self._build_tray()
+        # 先按本机记忆回退团队上下文（D15），再重算白名单，避免启动时读到失效团队
+        self._rebuild_team_switcher()
+        self._refresh_visibility()
 
         # 定时提醒：启动时 + 每小时
         self._timer = QTimer(self)
@@ -82,8 +94,9 @@ class MainWindow(QMainWindow):
 
         self.refresh_projects_nav()
         self._load_assignee_options()
-        self._daily.set_members(repository.list_users())
-        self._update_status_bar()
+        # 成员名单按 6.3 隔离（R4 唯一入口 auth.visible_users）
+        self._daily.set_members(auth.visible_users(self._auth))
+        self._update_user_menu()
         self.navigate("dashboard")
 
     # ================= 界面构建 =================
@@ -179,48 +192,61 @@ class MainWindow(QMainWindow):
         sidebar.setFixedWidth(230)
         side = QVBoxLayout(sidebar)
 
+        # 团队切换器（D5）：选定具体团队后项目/看板/列表/每日进度全部限定该团队
+        side.addWidget(QLabel("当前团队"))
+        self._team_combo = QComboBox()
+        self._team_combo.currentIndexChanged.connect(self._on_team_switched)
+        side.addWidget(self._team_combo)
+        side.addSpacing(8)
+
         side.addWidget(QLabel("导航"))
         self._nav_list = QListWidget()
         self._nav_list.setObjectName("navList")
         # 不获取焦点，避免 Windows 风格绘制刺眼的焦点框
         self._nav_list.setFocusPolicy(Qt.NoFocus)
-        self._nav_list.addItem("仪表盘")
-        self._nav_list.addItem("每日进度")
-        self._nav_list.addItem("项目管理")
-        self._nav_list.addItem("团队管理")
-        # 高度刚好容纳全部导航项：QListWidget 默认垂直方向 Expanding，
-        # 窗口被压矮时会被布局压缩，从而出现纵向滚动条；固定高度后永不出现
-        self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._nav_list.setFixedHeight(
-            sum(self._nav_list.sizeHintForRow(i)
-                for i in range(self._nav_list.count()))
-            + 2 * self._nav_list.frameWidth() + 2
-        )
-        self._nav_list.setCurrentRow(0)
+        # R4：导航项由 rebuild_nav 按权限动态填充，此处只建壳；
+        # 行号不与页面对应，点击经 _nav_keys 映射到模块 key
+        self._resize_nav_to_content()
         self._nav_list.currentRowChanged.connect(self._on_nav_changed)
         side.addWidget(self._nav_list)
 
         side.addStretch(1)
-        self._theme_btn = QPushButton("切换暗色")
-        self._theme_btn.clicked.connect(self._toggle_theme)
-        side.addWidget(self._theme_btn)
-        self._update_theme_button()
-        self._pwd_btn = QPushButton("修改密码")
-        self._pwd_btn.clicked.connect(self._change_password)
-        side.addWidget(self._pwd_btn)
-        self._update_btn = QPushButton("检查更新")
-        self._update_btn.clicked.connect(self._on_update_clicked)
-        side.addWidget(self._update_btn)
+        # OPT-001：工具按钮收拢到右上角用户菜单，侧栏底部仅保留退出登录
+        self._logout_btn = QPushButton("退出登录")
+        self._logout_btn.clicked.connect(self._logout)
+        side.addWidget(self._logout_btn)
 
         root.addWidget(sidebar)
+
+        # ---------- 右侧视图（顶栏：右上角用户菜单 OPT-001 + 视图栈） ----------
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+        topbar = QHBoxLayout()
+        topbar.setContentsMargins(8, 6, 12, 6)
+        topbar.addStretch(1)
+        self._user_btn = QToolButton()
+        self._user_btn.setObjectName("userMenuBtn")
+        self._user_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._user_btn.setPopupMode(QToolButton.InstantPopup)
+        self._user_menu = QMenu(self._user_btn)
+        self._theme_action = self._user_menu.addAction(
+            "切换暗色", self._toggle_theme)
+        self._user_menu.addAction("修改密码", self._change_password)
+        self._update_action = self._user_menu.addAction(
+            "检查更新", self._on_update_clicked)
+        self._user_btn.setMenu(self._user_menu)
+        topbar.addWidget(self._user_btn)
+        right_layout.addLayout(topbar)
+        root.addWidget(right, 1)
 
         # ---------- 右侧视图 ----------
         self._stack = QStackedWidget()
         self._dashboard = DashboardView()
         self._daily = DailyView()
         self._projects_view = ProjectsView()
-        self._team = TeamView()
+        self._org = OrgView()
 
         # 项目页：顶部项目管理栏 + 下方看板/列表
         project_page = QWidget()
@@ -239,9 +265,27 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self._daily)          # 1
         self._stack.addWidget(self._projects_view)  # 2
         self._stack.addWidget(project_page)         # 3
-        self._stack.addWidget(self._team)           # 4 团队管理
-        root.addWidget(self._stack, 1)
+        self._stack.addWidget(self._org)            # 4 组织管理
+        # R4 兜底（7.1 配套要点 3）：无任何模块权限的成员不白屏，显示占位页。
+        # dashboard.view 对全部内置角色默认授予，该页仅在权限被极端裁剪时出现。
+        placeholder = QLabel("当前成员没有任何可见模块权限，请联系管理员开通。")
+        placeholder.setAlignment(Qt.AlignCenter)
+        placeholder.setWordWrap(True)
+        placeholder.setStyleSheet("color: #7a8794; padding: 48px;")
+        self._stack.addWidget(placeholder)          # 5 占位页
+        right_layout.addWidget(self._stack, 1)
         self.setCentralWidget(central)
+
+        # 页面 key → widget（7.1 配套要点 1）：导航项动态增删，页面顺序固定，
+        # 两套索引必须解耦；页面 key 与模块 key 一致（permissions.MODULES）
+        self._project_page = project_page
+        self._pages: dict[str, QWidget] = {
+            "dashboard": self._dashboard,
+            "daily": self._daily,
+            "projects": self._projects_view,
+            "org": self._org,
+            "placeholder": placeholder,
+        }
 
         # 信号连接
         self._dashboard.edit_profile_requested.connect(self._edit_profile)
@@ -264,6 +308,8 @@ class MainWindow(QMainWindow):
         self._projects_view.create_requested.connect(self._new_project)
         self._projects_view.edit_requested.connect(self._edit_project)
         self._projects_view.delete_requested.connect(self._delete_project)
+        # 公司名称变更后即时刷新主窗口与托盘标题（R5，无需重启）
+        self._org.company_updated.connect(self._apply_company_title)
 
     def _build_tray(self) -> None:
         self._tray = None
@@ -279,7 +325,7 @@ class MainWindow(QMainWindow):
         quit_action = menu.addAction("退出")
         quit_action.triggered.connect(self._quit)
         self._tray.setContextMenu(menu)
-        self._tray.setToolTip("ache-manager 项目管理")
+        self._tray.setToolTip(repository.company_name() or "ache-manager")
         self._tray.activated.connect(
             lambda reason: self._show_window()
             if reason == QSystemTrayIcon.Trigger else None
@@ -289,28 +335,74 @@ class MainWindow(QMainWindow):
     # ================= 导航与刷新 =================
 
     def navigate(self, nav: str | int) -> None:
-        # 补 G3：进入任何页面前重算鉴权上下文
+        # 补 G3：进入任何页面前重算鉴权上下文（含团队上下文，D5）；
+        # 模块可见性一并重算（R4），授权变更后导航随权限收窄/放宽
         self._refresh_visibility()
         if isinstance(nav, int) and self._visible is not None and nav not in self._visible:
-            # 已失去该项目的访问权（授权被改），退回项目管理页而非展示越权数据
+            # 已失去该项目的访问权（授权被改或团队上下文切换），退回项目管理页
             nav = "projects"
+        if isinstance(nav, str) and nav != "placeholder" and nav not in self._nav_keys:
+            # 模块权限收窄（授权被改或团队切换）：退回首个可用模块或占位页
+            nav = self._nav_keys[0] if self._nav_keys else "placeholder"
         self._current_nav = nav
-        if nav == "dashboard":
-            self._stack.setCurrentIndex(0)
-        elif nav == "daily":
-            self._stack.setCurrentIndex(1)
-        elif nav == "projects":
-            self._stack.setCurrentIndex(2)
-        elif nav == "team":
-            self._stack.setCurrentIndex(4)
-        else:
-            self._stack.setCurrentIndex(3)
+        # 页面按 key 查 widget（7.1 配套要点 1），与导航行号彻底解耦
+        if isinstance(nav, int):
+            self._stack.setCurrentWidget(self._project_page)
             self._content_stack.setCurrentIndex(
                 0 if self._project_view == "board" else 1
             )
             self._sync_project_combo()
+        else:
+            self._stack.setCurrentWidget(self._pages[nav])
         self._sync_nav_selection()
         self.refresh_current()
+
+    def rebuild_nav(self, ctx: auth.AuthContext | None = None) -> None:
+        """按权限重建导航项（R4，7.1）：数据驱动 + row→key 映射，杜绝行号错位。
+
+        模块 key 与显示名均以 permissions.MODULES 为唯一来源；页面 key 与
+        模块 key 一致，navigate 经 self._pages 查 widget。
+        """
+        if ctx is None:
+            ctx = self._auth or auth.context()
+        self._nav_keys = [
+            key for key in permissions.MODULES
+            if auth.can_view_module(ctx, key)
+        ]
+        self._nav_list.blockSignals(True)
+        self._nav_list.clear()
+        for key in self._nav_keys:
+            self._nav_list.addItem(permissions.MODULES[key])
+        self._resize_nav_to_content()
+        # 保持当前导航：仍在权限集内则原位保持；项目页不高亮任何模块
+        current = self._current_nav if isinstance(self._current_nav, str) else None
+        if current in self._nav_keys:
+            row = self._nav_keys.index(current)
+        elif isinstance(self._current_nav, int):
+            row = -1
+        elif self._nav_keys:
+            row = 0
+        else:
+            row = -1
+        self._nav_list.setCurrentRow(row)
+        self._nav_list.blockSignals(False)
+        if current is not None and current not in self._nav_keys:
+            # 当前模块已不可见（授权被改/启动即无权限）：转移首个可用模块或占位页
+            self.navigate(self._nav_keys[0] if self._nav_keys else "placeholder")
+
+    def _resize_nav_to_content(self) -> None:
+        """导航高度刚好容纳全部导航项（7.1 配套要点 2），每次 rebuild_nav 后调用。
+
+        QListWidget 默认垂直方向 Expanding，窗口被压矮时会被布局压缩，
+        从而出现纵向滚动条；固定高度后永不出现。
+        """
+        self._nav_list.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._nav_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._nav_list.setFixedHeight(
+            sum(self._nav_list.sizeHintForRow(i)
+                for i in range(self._nav_list.count()))
+            + 2 * self._nav_list.frameWidth() + 2
+        )
 
     def refresh_current(self) -> None:
         nav = self._current_nav
@@ -320,8 +412,10 @@ class MainWindow(QMainWindow):
             self._refresh_daily()
         elif nav == "projects":
             self._refresh_projects()
-        elif nav == "team":
-            self._refresh_team()
+        elif nav == "org":
+            self._refresh_org()
+        elif nav == "placeholder":
+            return  # 占位页无数据可刷（7.1 兜底）
         else:
             items = repository.list_work_items(
                 project_id=nav,
@@ -349,7 +443,8 @@ class MainWindow(QMainWindow):
         items = repository.list_work_items(
             only_open=True, order="deadline", assignee=assignee,
             project_ids=self._visible)
-        since = (date.today() - timedelta(days=12 * 31)).isoformat()
+        # BUG-001：数据查询窗口与热力图渲染窗口共用自然月起点
+        since = months_ago_first(12).isoformat()
         heatmap_counts = repository.daily_completed_counts(since, self._visible)
         self._dashboard.set_data(
             repository.get_current_user(),
@@ -362,11 +457,11 @@ class MainWindow(QMainWindow):
         self._projects_view.set_data(
             projects, repository.project_status_counts(self._visible))
 
-    def _refresh_team(self) -> None:
-        self._team.refresh()
-        # 成员名单变化后同步负责人过滤与每日进度成员筛选
+    def _refresh_org(self) -> None:
+        self._org.refresh()
+        # 成员名单变化后同步负责人过滤与每日进度成员筛选（6.3 隔离名单）
         self._load_assignee_options()
-        self._daily.set_members(repository.list_users())
+        self._daily.set_members(auth.visible_users(self._auth))
 
     def _refresh_daily(self) -> None:
         end = date.today()
@@ -406,17 +501,10 @@ class MainWindow(QMainWindow):
         self._project_combo.blockSignals(False)
 
     def _sync_nav_selection(self) -> None:
+        current = self._current_nav if isinstance(self._current_nav, str) else None
+        row = self._nav_keys.index(current) if current in self._nav_keys else -1
         self._nav_list.blockSignals(True)
-        if self._current_nav == "dashboard":
-            self._nav_list.setCurrentRow(0)
-        elif self._current_nav == "daily":
-            self._nav_list.setCurrentRow(1)
-        elif self._current_nav == "projects":
-            self._nav_list.setCurrentRow(2)
-        elif self._current_nav == "team":
-            self._nav_list.setCurrentRow(3)
-        else:
-            self._nav_list.setCurrentRow(-1)
+        self._nav_list.setCurrentRow(row)
         self._nav_list.blockSignals(False)
 
     def jump_to_project(self, project_id: int) -> None:
@@ -425,14 +513,51 @@ class MainWindow(QMainWindow):
     # ================= 事件处理 =================
 
     def _on_nav_changed(self, row: int) -> None:
-        if row == 0:
-            self.navigate("dashboard")
-        elif row == 1:
-            self.navigate("daily")
-        elif row == 2:
-            self.navigate("projects")
-        elif row == 3:
-            self.navigate("team")
+        # row→key 映射（7.1）：导航项按权限动态增删后，行号不再与页面一一对应
+        if 0 <= row < len(self._nav_keys):
+            self.navigate(self._nav_keys[row])
+
+    # ---------- 团队切换器（D5 / D15） ----------
+
+    def _rebuild_team_switcher(self) -> None:
+        """重建团队切换器：管理员列全部团队，普通成员仅列自己加入的团队。
+
+        记忆的团队已被删除或自己已被移出时，静默回退到「全部（我参与的）」
+        并写回本机状态，不弹错误框（D15）；一个团队都不属于时仅剩「全部」项。
+        """
+        ctx = auth.context()
+        if ctx.is_platform_admin or ctx.is_company_admin:
+            teams = repository.list_teams()
+        else:
+            user = repository.get_current_user()
+            teams = repository.list_teams_of_user(user.id) if user else []
+        remembered = database.current_team_id()
+        if remembered is not None and not any(t.id == remembered for t in teams):
+            remembered = None
+            database.set_current_team_id(None)
+        self._team_combo.blockSignals(True)
+        self._team_combo.clear()
+        self._team_combo.addItem("★ 全部（我参与的）", None)
+        for team in teams:
+            self._team_combo.addItem(team.name, team.id)
+        self._team_combo.setCurrentIndex(max(self._team_combo.findData(remembered), 0))
+        self._team_combo.blockSignals(False)
+
+    def _on_team_switched(self, index: int) -> None:
+        if index < 0:
+            return
+        # 切换团队 = 切换数据上下文：写回本机状态后强制重建鉴权上下文（8.1），
+        # 不复用旧白名单，杜绝切换后越权残留。重走 navigate：项目越权退回、
+        # 模块权限随团队角色收窄（如新团队无组织权限）均在 navigate 内统一处理。
+        database.set_current_team_id(self._team_combo.itemData(index))
+        self.refresh_projects_nav()
+        self.navigate(self._current_nav)
+
+    def _apply_company_title(self) -> None:
+        """公司名称变更后即时刷新主窗口与托盘标题（R5/OPT-003，无需重启）。"""
+        self.setWindowTitle(repository.company_name() or "ache-manager")
+        if self._tray is not None:
+            self._tray.setToolTip(repository.company_name() or "ache-manager")
 
     def _on_project_combo_changed(self, index: int) -> None:
         if index < 0:
@@ -468,14 +593,14 @@ class MainWindow(QMainWindow):
             self.refresh_current()
 
     def _load_assignee_options(self) -> None:
-        """重建负责人过滤下拉框（保留当前选择）。"""
+        """重建负责人过滤下拉框（保留当前选择；名单按 6.3 隔离）。"""
         selected = self._assignee_filter
         self._assignee_combo.blockSignals(True)
         self._assignee_combo.clear()
         self._assignee_combo.addItem("全部", "")
         self._assignee_combo.addItem("我的", "mine")
         self._assignee_combo.addItem("未指派", "unassigned")
-        for user in repository.list_users():
+        for user in auth.visible_users(self._auth):
             self._assignee_combo.addItem(user.name, user.id)
         index = self._assignee_combo.findData(selected)
         self._assignee_combo.setCurrentIndex(max(index, 0))
@@ -490,7 +615,12 @@ class MainWindow(QMainWindow):
         dlg = ProjectDialog(parent=self)
         if dlg.exec() == ProjectDialog.Accepted:
             data = dlg.get_data()
-            project = services.create_project(data["name"], data["description"])
+            try:
+                project = services.create_project(
+                    data["name"], data["description"], team_id=data.get("team_id"))
+            except services.BusinessError as exc:
+                QMessageBox.warning(self, "提示", str(exc))
+                return
             member_ids = dlg.member_ids()
             if member_ids is not None:
                 try:
@@ -517,7 +647,13 @@ class MainWindow(QMainWindow):
         dlg = ProjectDialog(project, self)
         if dlg.exec() == ProjectDialog.Accepted:
             data = dlg.get_data()
-            services.update_project(project.id, data["name"], data["description"])
+            try:
+                # team_id 仅在对话框启用团队选择（管理员）时返回，否则保持原归属
+                services.update_project(
+                    project.id, data["name"], data["description"],
+                    team_id=data.get("team_id", repository._KEEP))
+            except services.BusinessError as exc:
+                QMessageBox.warning(self, "提示", str(exc))
             member_ids = dlg.member_ids()
             if member_ids is not None:
                 try:
@@ -657,11 +793,11 @@ class MainWindow(QMainWindow):
             repository.update_user(user.id, data["name"], data["title"],
                                    data["avatar_path"])
             self._load_assignee_options()
-            self._daily.set_members(repository.list_users())
-            self._update_status_bar()
+            self._daily.set_members(auth.visible_users(self._auth))
+            self._update_user_menu()
             self.refresh_current()
 
-    # ---------- 可见性与状态栏 ----------
+    # ---------- 可见性 ----------
 
     def _refresh_visibility(self) -> None:
         """重算鉴权上下文与可见项目白名单（补 G3）。
@@ -669,9 +805,18 @@ class MainWindow(QMainWindow):
         2.0.0 仅在项目成员变动后由调用方显式触发；授权也可能由管理员在其他会话
         中改动，故现在同样在页面切换、从托盘唤回、定时提醒前重算。走 auth 而非直接
         调 repository，是为 2.0.2 叠加团队维度时只改 auth 一处。
+
+        2.0.4：模块可见性（R4）一并重算——授权变更后导航随权限收窄/放宽；
+        集合未变时不重建，避免选中态闪烁。
         """
         self._auth = auth.context()
         self._visible = auth.visible_project_ids(self._auth)
+        keys = [
+            key for key in permissions.MODULES
+            if auth.can_view_module(self._auth, key)
+        ]
+        if keys != self._nav_keys:
+            self.rebuild_nav(self._auth)
 
     def _change_password(self) -> None:
         dlg = PasswordDialog("修改密码", require_old=True, parent=self)
@@ -685,13 +830,12 @@ class MainWindow(QMainWindow):
             return
         QMessageBox.information(self, "修改密码", "密码修改成功")
 
-    def _update_status_bar(self) -> None:
-        cfg = database.config()
-        text = f"数据库：{cfg['host']}:{cfg['port']}/{cfg['database']}"
+    def _update_user_menu(self) -> None:
+        """右上角用户菜单按钮显示当前成员（OPT-001，状态栏已停用）。"""
         user = repository.get_current_user()
         if user:
-            text += f"　　当前成员：{user.name}"
-        self.statusBar().showMessage(text)
+            self._user_btn.setText(user.name)
+            self._user_btn.setIcon(QIcon(make_avatar_pixmap(user, 32)))
 
     # ---------- 主题 ----------
 
@@ -704,7 +848,8 @@ class MainWindow(QMainWindow):
 
     def _update_theme_button(self) -> None:
         current = repository.get_setting("theme", "light")
-        self._theme_btn.setText("切换暗色" if current == "light" else "切换亮色")
+        self._theme_action.setText(
+            "切换暗色" if current == "light" else "切换亮色")
 
     # ---------- 备份 ----------
 
@@ -730,8 +875,8 @@ class MainWindow(QMainWindow):
         if self._check_worker is not None and self._check_worker.isRunning():
             return
         if manual:
-            self._update_btn.setText("正在检查…")
-            self._update_btn.setEnabled(False)
+            self._update_action.setText("正在检查…")
+            self._update_action.setEnabled(False)
         self._check_worker = updater.UpdateCheckWorker(self)
         self._check_worker.finished_check.connect(
             lambda result: self._on_update_checked(result, manual)
@@ -739,8 +884,8 @@ class MainWindow(QMainWindow):
         self._check_worker.start()
 
     def _on_update_checked(self, result: dict, manual: bool) -> None:
-        self._update_btn.setEnabled(True)
-        self._update_btn.setText("检查更新")
+        self._update_action.setEnabled(True)
+        self._update_action.setText("检查更新")
         if "error" in result:
             if manual:
                 QMessageBox.warning(self, "检查更新失败", result["error"])
@@ -755,7 +900,7 @@ class MainWindow(QMainWindow):
         self._latest_release = result
         # 发现新版本：按钮切换为提示态（跳过版本不自动提示）
         if repository.get_setting("skip_version") != result["version"]:
-            self._update_btn.setText(f"发现新版本 v{result['version']}")
+            self._update_action.setText(f"发现新版本 v{result['version']}")
         # 手动检查直接弹出更新内容与确认；自动检查仅提示
         if manual:
             self._show_update_dialog(result)
@@ -802,6 +947,28 @@ class MainWindow(QMainWindow):
             self._tray.showMessage("截止日期提醒", body, QSystemTrayIcon.Warning, 8000)
 
     # ---------- 窗口行为 ----------
+
+    @property
+    def logged_out(self) -> bool:
+        """本轮主窗口是否以「退出登录」方式结束（供 main() 循环判断）。"""
+        return self._logged_out
+
+    def _logout(self) -> None:
+        """退出当前账户：清除本机登录态与团队记忆后回到登录窗口。
+
+        团队切换器记忆一并清除，避免下一账户继承上一账户的团队上下文。
+        """
+        answer = QMessageBox.question(self, "退出登录", "确定退出当前账户？")
+        if answer != QMessageBox.Yes:
+            return
+        self._logged_out = True
+        self._really_quit = True   # 关闭窗口时不隐藏到托盘
+        database.set_current_user_id(None)
+        database.set_current_team_id(None)
+        if self._tray is not None:
+            self._tray.hide()
+        self.close()
+        QApplication.quit()        # 结束本轮事件循环，由 main() 重新走登录
 
     def _show_window(self) -> None:
         # 补 G3：从托盘唤回时经 navigate 重算可见性并刷新当前页（已越权的项目会自动退回）

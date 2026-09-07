@@ -79,27 +79,33 @@ def _login() -> bool:
 
 def main() -> int:
     qt_app = QApplication(sys.argv)
-    qt_app.setApplicationName("ache-manager")
     qt_app.setApplicationVersion(APP_VERSION)
     if ICON_PATH.exists():
         qt_app.setWindowIcon(QIcon(str(ICON_PATH)))
 
     if not _connect_database():
         return 1
+    # R5：应用名带公司名。setApplicationName 必须移到连库成功之后，
+    # 否则拿不到公司名；连库失败路径保持通用文案（D12）。
+    from app import repository
+    qt_app.setApplicationName(repository.company_name() or "ache-manager")
+
     if not _bootstrap():
         return 1
 
     backup.auto_backup()
-
-    if not _login():
-        return 0
-
-    from app import repository
     apply_theme(qt_app, repository.get_setting("theme", "light"))
 
-    window = MainWindow()
-    window.show()
-    return qt_app.exec()
+    # 登录 → 主窗口循环（2.0.4 测试反馈：支持退出登录换账户）。每轮一个
+    # 事件循环；主窗口以「退出登录」方式结束时回到登录窗口，其余结束方式
+    # （托盘退出、更新安装、登录取消）一律退出进程。
+    while _login():
+        window = MainWindow()
+        window.show()
+        qt_app.exec()
+        if not window.logged_out:
+            return 0
+    return 0
 
 
 if __name__ == "__main__":

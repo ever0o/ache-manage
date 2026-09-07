@@ -114,10 +114,15 @@ QFrame#userCard {
 }
 QLabel#userName { font-size: 14pt; font-weight: bold; }
 QLabel#userTitle { color: #7a8794; }
-/* 用户卡内部容器：透明，避免全局灰色底透出形成色块 */
-QWidget#cardInner { background: transparent; }
+/* 用户卡内部容器：OPT-002 独立统计小卡片 */
+QWidget#cardInner {
+    background: #f8fafc;
+    border: 1px solid #e0e3e7;
+    border-radius: 8px;
+    padding: 6px 12px;
+}
 QLabel#statValue { font-size: 16pt; font-weight: bold; color: #1e88e5; }
-QLabel#statCaption { color: #7a8794; font-size: 9pt; }
+QLabel#statCaption { color: #7a8794; font-size: 10pt; }
 QLabel#avatarPreview {
     background: #eceff3;
     border-radius: 36px;
@@ -231,3 +236,15 @@ QLabel#spanCell[kind="finished"] { background: #dcfce7; color: #15803d; }
 /* ---------- 同步管理 ---------- */
 QLabel#pageTip { color: #7a8794; }
 QLabel#syncStatus { color: #5a6572; padding: 4px 0; }
+
+/* ---------- 仪表盘（缺陷清单：hover 提示、空态、用户菜单） ---------- */
+QTableWidget::item:hover { background: rgba(30, 136, 229, 0.08); }
+QLabel#emptyHint { color: #9aa0a6; font-size: 13px; }
+QToolButton#userMenuBtn {
+    padding: 4px 10px;
+    border: 1px solid #e0e3e7;
+    border-radius: 6px;
+    background: #ffffff;
+}
+QToolButton#userMenuBtn:hover { border-color: #90caf9; }
+QToolButton#userMenuBtn::menu-indicator { subcontrol-position: right center; right: 4px; }

@@ -16,6 +16,21 @@ GAP = 3            # 间隔
 LEFT_LABEL_W = 30  # 左侧星期标签宽度
 
 
+def months_ago_first(months: int, ref: date | None = None) -> date:
+    """含当月共 months 个自然月窗口的起始月初。
+
+    数据查询（main_window._refresh_dashboard）与热力图渲染共用同一窗口，
+    保证窗口两端一致：X 轴恰好渲染 months 个不重复的月份标签（BUG-001）。
+    """
+    ref = ref or date.today()
+    y, m = ref.year, ref.month
+    for _ in range(months - 1):
+        m -= 1
+        if m == 0:
+            y, m = y - 1, 12
+    return date(y, m, 1)
+
+
 class HeatmapWidget(QWidget):
     """按周为列、周一~周日为行的热力图。"""
 
@@ -38,9 +53,11 @@ class HeatmapWidget(QWidget):
     def set_counts(self, counts: dict[str, int], months: int = 12) -> None:
         self._counts = counts
         self._end = date.today()
-        start = self._end - timedelta(days=months * 31)
-        # 对齐到周一
-        self._start = start - timedelta(days=start.weekday())
+        # 自然月窗口（BUG-001）：起始取 months 个月前的月初，再对齐周一保证
+        # 每列完整一周。对齐最多前移 6 天（上月尾日期 day≥25，不会多出
+        # 月份标签），窗口内恰含 months 个自然月。
+        first = months_ago_first(months, self._end)
+        self._start = first - timedelta(days=first.weekday())
         self._rebuild_cells()
         self.updateGeometry()
         self.update()
@@ -77,15 +94,14 @@ class HeatmapWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        # 星期标签
+        # 星期标签（BUG-001：完整展示周一~周日）
         painter.setPen(QPen(QColor("#8a8f98")))
-        day_names = ["一", "", "三", "", "五", "", "日"]
+        day_names = ["一", "二", "三", "四", "五", "六", "日"]
         for i, name in enumerate(day_names):
-            if name:
-                painter.drawText(
-                    QRect(0, 20 + i * (CELL + GAP), LEFT_LABEL_W - 4, CELL),
-                    Qt.AlignRight | Qt.AlignVCenter, name,
-                )
+            painter.drawText(
+                QRect(0, 20 + i * (CELL + GAP), LEFT_LABEL_W - 4, CELL),
+                Qt.AlignRight | Qt.AlignVCenter, name,
+            )
 
         max_count = max(self._counts.values(), default=0)
         empty_color = self._empty_color()
@@ -101,12 +117,13 @@ class HeatmapWidget(QWidget):
                 color = COLOR_SCALE[level]
             painter.fillRect(rect, QColor(color))
 
-        # 月份标签
+        # 月份标签（按自然月首列标注；对齐产生的上月尾 day>7 不标注）
         painter.setPen(QPen(QColor("#8a8f98")))
         last_month = None
         for d, rect in self._cells:
-            if d.day <= 7 and d.month != last_month:
-                last_month = d.month
+            key = (d.year, d.month)
+            if d.day <= 7 and key != last_month:
+                last_month = key
                 painter.drawText(rect.x(), 14, f"{d.month}月")
         painter.end()
 

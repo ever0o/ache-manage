@@ -12,7 +12,7 @@ from ..models import (
     BOARD_COLUMNS, PRIORITY_LABELS, PRIORITY_ORDER, TYPE_LABELS, TYPE_ORDER,
     WorkItem,
 )
-from .. import repository
+from .. import auth, repository
 
 
 class BulkEditDialog(QDialog):
@@ -52,11 +52,11 @@ class BulkEditDialog(QDialog):
             self._priority_combo.addItem(PRIORITY_LABELS[p], p)
         form.addRow("优先级", self._priority_combo)
 
-        # 指派人：不修改 / 设置为某成员 / 清除
+        # 指派人：不修改 / 设置为某成员 / 清除（名单按 6.3 隔离，R4 唯一入口）
         self._assignee_combo = QComboBox()
         self._assignee_combo.addItem("不修改指派人", "")
         self._assignee_combo.addItem("清除指派人", "clear")
-        for user in repository.list_users():
+        for user in auth.visible_users(auth.context()):
             self._assignee_combo.addItem(f"指派给 {user.name}", user.id)
         form.addRow("指派人", self._assignee_combo)
 

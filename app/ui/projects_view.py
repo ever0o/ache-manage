@@ -46,6 +46,12 @@ class _ProjectCard(QFrame):
         desc.setWordWrap(True)
         layout.addWidget(desc)
 
+        # 归属团队（R1：项目层级展示；多团队场景下便于区分）
+        if project.team_name:
+            team = QLabel(f"团队：{project.team_name}")
+            team.setObjectName("cardMeta")
+            layout.addWidget(team)
+
         # 工作项统计
         total = sum(stats.values())
         doing = sum(c for s, c in stats.items() if s in DOING_STATUSES)

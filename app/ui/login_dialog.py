@@ -70,7 +70,8 @@ class LoginDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("登录 - ache-manager")
+        # R5：登录发生在 database.init() 之后，公司名可用（D12：连库失败路径除外）
+        self.setWindowTitle(repository.app_title("登录"))
         self.setMinimumWidth(400)
         self._user_id: int | None = None
 
